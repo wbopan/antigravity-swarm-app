@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Swarm</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<main id="root" aria-live="polite"></main>
+
+<button id="scroll-bottom" class="scroll-bottom glass" type="button" aria-label="Scroll to bottom" hidden>
+  <span class="sym" style="--sym-url:url('symbols/keyboard_arrow_down.svg');--sym-size:22px"></span>
+</button>
+
+<button id="selection-reply" class="selection-reply glass" type="button" hidden>
+  <span class="sym" style="--sym-url:url('symbols/reply.svg');--sym-size:16px"></span>
+  <span>Reply</span>
+</button>
+
+<div id="msg-context-menu" class="msg-context-menu glass" role="menu" hidden></div>
+
+<div id="composer-dock" class="composer-dock" hidden></div>
+<div id="drop-ring" class="drop-ring" hidden></div>
+
+<script src="markdown.js"></script>
+<script src="composer.js"></script>
+<script src="app.js"></script>
+<script src="perf.js"></script>
+</body>
+</html>

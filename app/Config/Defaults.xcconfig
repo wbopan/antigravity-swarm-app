@@ -1,0 +1,10 @@
+// Build-time defaults. Put your own values in Config/Local.xcconfig (not committed), e.g.
+//   DEVELOPMENT_TEAM = ABCDE12345               your Apple Developer team id
+//   SWARM_BUNDLE_ID = com.yourname.swarm
+//   SWARM_DEFAULT_BASE = http:/$()/my-mac.local:41120   (xcconfig reads // as a comment, hence $())
+//   SWARM_DEFAULT_TOKEN = <the SWARMD_TOKEN you gave swarmd>
+// The address and token can also be changed in the app's Settings.
+SWARM_BUNDLE_ID = com.example.swarm
+SWARM_DEFAULT_BASE =
+SWARM_DEFAULT_TOKEN =
+#include? "Local.xcconfig"
