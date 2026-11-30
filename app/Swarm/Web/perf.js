@@ -1,18 +1,21 @@
 // Swarm web view telemetry: how long a key press takes to reach the screen, frames that run
 // long, and how long each message from Swift takes to render. Sent to Swift in batches
-// ({action: "telemetry"}), which forwards them to swarmd's telemetry store.
+// ({action: "telemetry"}), which forwards them to the runner's telemetry store.
 "use strict";
 
 (function () {
   const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.swarm;
   if (!handler) return; // the standalone preview has nowhere to send them
 
+  const DOM_SAMPLE_INTERVAL_MS = 5000;
   let queue = [];
   const inputLags = [];
   const frames = { long: 0, worst: 0 };
   let watchUntil = 0;
   let watching = false;
   let lastFrame = 0;
+  let visSeq = 0;
+  let lastDomSampleAt = 0;
 
   function context() {
     const st = window.SwarmChat && window.SwarmChat.getState ? window.SwarmChat.getState() : {};
@@ -50,15 +53,29 @@
     }
     flush();
   }, 30000);
-  document.addEventListener("visibilitychange", () => { if (document.hidden) flush(); });
+  document.addEventListener("visibilitychange", () => {
+    visSeq += 1;
+    if (document.hidden) {
+      watching = false;
+      lastFrame = 0;
+      flush();
+    }
+  });
 
   // Frames are watched only for a few seconds after typing or rendering, not all the time.
   function watchFrames(seconds) {
+    if (document.hidden) return;
     watchUntil = Math.max(watchUntil, performance.now() + seconds * 1000);
     if (watching) return;
     watching = true;
     lastFrame = 0;
+    const seq = visSeq;
     const step = (t) => {
+      if (document.hidden || seq !== visSeq) {
+        watching = false;
+        lastFrame = 0;
+        return;
+      }
       if (lastFrame) {
         const gap = t - lastFrame;
         // Over 5 s is the app coming back from the background, not a slow frame.
@@ -77,22 +94,31 @@
 
   // Key press to the frame that shows it: from the event's own time stamp to the next paint.
   function onInputEvent(e) {
+    if (document.hidden) return;
     const start = e.timeStamp;
+    const seq = visSeq;
     watchFrames(2);
     requestAnimationFrame(() => {
       setTimeout(() => {
-        const lag = performance.now() - start;
+        if (document.hidden || seq !== visSeq) return;
+        const now = performance.now();
+        const lag = now - start;
         inputLags.push(lag);
         if (lag > 150) {
-          // What the page held at that moment: size, running animations (shimmer, spinners) and glass.
-          const anims = document.getAnimations ? document.getAnimations() : [];
-          record("input_lag", lag, Object.assign({
-            type: e.type, key: e.key && e.key.length > 1 ? e.key : undefined,
-            height: document.documentElement.scrollHeight,
-            nodes: document.getElementsByTagName("*").length,
-            animations: anims.filter((a) => a.playState === "running").length,
-            shimmer: document.querySelectorAll(".shimmer").length,
-          }, context()));
+          const extra = {
+            type: e.type,
+            key: e.key && e.key.length > 1 ? e.key : undefined,
+          };
+          // Throttle expensive DOM reflow/query inspection so slow typing does not compound itself.
+          if (now - lastDomSampleAt >= DOM_SAMPLE_INTERVAL_MS) {
+            lastDomSampleAt = now;
+            const anims = document.getAnimations ? document.getAnimations() : [];
+            extra.height = document.documentElement.scrollHeight;
+            extra.nodes = document.getElementsByTagName("*").length;
+            extra.animations = anims.filter((a) => a.playState === "running").length;
+            extra.shimmer = document.querySelectorAll(".shimmer").length;
+          }
+          record("input_lag", lag, Object.assign(extra, context()));
         }
       }, 0);
     });
@@ -107,13 +133,16 @@
     const receive = chat.receive;
     chat.receive = function (msg) {
       const start = performance.now();
+      const hiddenAtStart = document.hidden;
+      const seq = visSeq;
       const result = receive.apply(this, arguments);
       const type = msg && msg.type;
-      if (type === "setSession" || type === "patch" || type === "setHome") {
+      if (!hiddenAtStart && (type === "setSession" || type === "patch" || type === "setHome")) {
         const sync = performance.now() - start;
         const upserts = (msg.upsert && msg.upsert.length) || (msg.items && msg.items.length) || 0;
         watchFrames(1);
         requestAnimationFrame(() => setTimeout(() => {
+          if (document.hidden || seq !== visSeq) return;
           const total = performance.now() - start;
           if (total < 10000 && (type !== "patch" || total > 50)) {
             record("render", total, Object.assign({ type, sync_ms: Math.round(sync), upserts }, context()));

@@ -1,0 +1,33 @@
+/* Agentix design tokens for the web views (index.html and pages.html load this first).
+   The native twin is Theme.swift (`Corner`, `Motion`, `Space`): the same names, the same values.
+   Change a value in both places, and never write a literal radius, duration or side margin in a
+   style sheet: scripts/design-lint.js fails on one. The rules for using them are in DESIGN.md. */
+
+:root {
+  /* Corner radii. A shape inside another, inset by d, takes the outer radius minus d
+     (22 card, 12 inset, 10 tile), so nested corners stay concentric. */
+  --r-card: 22px;    /* cards that span a column: live area, Board, checklists, question cards */
+  --r-bubble: 20px;  /* your blue bubbles and the queued messages */
+  --r-media: 16px;   /* a photo grid in a bubble */
+  --r-menu: 14px;    /* floating menus; their rows (5px in) take --r-menu-item */
+  --r-block: 12px;   /* blocks in a reply: code, tables, images, embeds, artifact cards, attachments */
+  --r-tile: 10px;    /* controls inside a card, 12px in from its edge: options, buttons, small frames */
+  --r-menu-item: 9px;
+  --r-row: 8px;      /* list rows and small fields */
+  --r-small: 6px;    /* small buttons in a block (Copy), file links */
+  --r-mark: 4px;     /* inline code, chips in text, tiny thumbnails, seams between photo tiles */
+  --r-capsule: 999px;
+
+  /* Motion. Short and quiet; animate only a real change of state or position. */
+  --t-quick: .15s;   /* hover, press release, colors, small fades */
+  --t-standard: .2s; /* a control changing state, a menu appearing */
+  --t-slow: .3s;     /* height and layout changes, pages sliding */
+  --ease-out-soft: cubic-bezier(.2, .8, .2, 1);
+
+  /* Side margin of the conversation and the Overview: in line with the toolbar's round buttons. */
+  --pad-x: 16px;
+}
+
+html[data-platform="mac"] {
+  --pad-x: 32px;
+}

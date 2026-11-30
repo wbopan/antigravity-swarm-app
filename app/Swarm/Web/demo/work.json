@@ -1,0 +1,373 @@
+{
+"type": "setSession",
+"sessionId": "demo-work",
+"title": "Work",
+"state": "working",
+"readOnly": false,
+"hasOlder": false,
+"model": "gemini-4-neon-high",
+"models": [],
+"members": [
+{
+"name": "test-runner",
+"conversation": "c1",
+"state": "working",
+"color": "#5856d6",
+"icon": "science"
+},
+{
+"name": "docs-writer",
+"conversation": "c2",
+"state": "idle",
+"color": "#e84a8a",
+"icon": "edit_note"
+}
+],
+"items": [
+{
+"id": "u1",
+"ord": 1,
+"kind": "user",
+"ts": 1795660007,
+"text": "看看昨晚的 CI 跑完没有，顺便把 changelog 更新一下"
+},
+{
+"id": "t2",
+"ord": 2,
+"kind": "thought",
+"ts": 1795660014,
+"text": "**Finding last night's run**\n\nThe nightly job ran on the build machine, so its log is the fastest check."
+},
+{
+"id": "t3",
+"ord": 3,
+"kind": "tool",
+"ts": 1795660021,
+"tool": {
+"name": "run_command",
+"status": "done",
+"icon": "terminal",
+"act": [
+"Running",
+"Ran"
+],
+"detail": "gh run list --workflow nightly --limit 1",
+"doing": "Running gh run list --workflow nightly --limit 1",
+"done": "Ran gh run list --workflow nightly --limit 1",
+"summary": "run_command",
+"secs": 6
+}
+},
+{
+"id": "t4",
+"ord": 4,
+"kind": "tool",
+"ts": 1795660028,
+"tool": {
+"name": "webview_browser",
+"status": "done",
+"icon": "web",
+"act": [
+"Checking",
+"Checked"
+],
+"detail": "the nightly run's test report",
+"doing": "Checking the nightly run's test report",
+"done": "Checked the nightly run's test report",
+"summary": "",
+"secs": 18
+}
+},
+{
+"id": "t5",
+"ord": 5,
+"kind": "tool",
+"ts": 1795660035,
+"tool": {
+"name": "call_mcp_tool",
+"status": "done",
+"icon": "extension",
+"act": [
+"Reading",
+"Read"
+],
+"detail": "CHANGELOG.md since v1.4.0",
+"doing": "Reading CHANGELOG.md since v1.4.0",
+"done": "Read CHANGELOG.md since v1.4.0",
+"summary": "changelog_read",
+"secs": 2
+}
+},
+{
+"id": "t6",
+"ord": 6,
+"kind": "tool",
+"ts": 1795660042,
+"tool": {
+"name": "call_mcp_tool",
+"status": "done",
+"icon": "extension",
+"act": [
+"Adding",
+"Added"
+],
+"detail": "2 entries, 修复 and 新功能",
+"doing": "Adding 2 entries, 修复 and 新功能",
+"done": "Added 2 entries, 修复 and 新功能",
+"summary": "changelog_add",
+"secs": 3
+}
+},
+{
+"id": "a7",
+"ord": 7,
+"kind": "agent",
+"ts": 1795660049,
+"text": "The nightly run finished at 23:12 and all 412 tests passed.\n\nI added the two merged changes to CHANGELOG.md under 修复 and 新功能."
+},
+{
+"id": "u8",
+"ord": 8,
+"kind": "user",
+"ts": 1795660056,
+"text": "那么 test-runner 那边怎么样了"
+},
+{
+"id": "t9",
+"ord": 9,
+"kind": "tool",
+"ts": 1795660063,
+"tool": {
+"name": "swarm",
+"status": "done",
+"icon": "hive",
+"act": [
+"Checking the swarm",
+"Checked the swarm"
+],
+"detail": "",
+"doing": "Checking the swarm",
+"done": "Checked the swarm",
+"summary": "swarm",
+"secs": 2
+}
+},
+{
+"id": "t10",
+"ord": 10,
+"kind": "tool",
+"ts": 1795660070,
+"tool": {
+"name": "post_message",
+"status": "done",
+"icon": "send",
+"act": [
+"Posting to @test-runner",
+"Posted to @test-runner"
+],
+"detail": "请拉取 todo-app 集成测试的最新状态，并看一下 flaky 用例的数量，然后 @…",
+"doing": "Posting to @test-runner 请拉取 todo-app 集成测试的最新状态，并看一下 flaky 用例的数量，然后 @…",
+"done": "Posted to @test-runner 请拉取 todo-app 集成测试的最新状态，并看一下 flaky 用例的数量，然后 @…",
+"summary": "#849 to board",
+"secs": 2,
+"post": "@test-runner 请拉取 todo-app 集成测试的最新状态，并看一下 flaky 用例的数量，然后 @coordinator 汇报。"
+}
+},
+{
+"id": "t11",
+"ord": 11,
+"kind": "tool",
+"ts": 1795660077,
+"tool": {
+"name": "swarm_wait",
+"status": "done",
+"icon": "hourglass_empty",
+"act": [
+"Waiting for mentions",
+"Waited for mentions"
+],
+"detail": "after #849",
+"doing": "Waiting for mentions after #849",
+"done": "Waited for mentions after #849",
+"summary": "for @mentions after #849",
+"secs": 95
+}
+},
+{
+"id": "t12",
+"ord": 12,
+"kind": "tool",
+"ts": 1795660084,
+"tool": {
+"name": "read_board",
+"status": "done",
+"icon": "forum",
+"act": [
+"Reading the board",
+"Read the board"
+],
+"detail": "@test-runner: 集成测试现在 96/102 通过，剩下 6 个在跑，没有 flaky。",
+"doing": "Reading the board #850",
+"done": "Read the board #850",
+"summary": "1 message from board (#850)",
+"secs": 2,
+"posts": [
+{
+"seq": 850,
+"agent": "test-runner",
+"text": "集成测试现在 96/102 通过，剩下 6 个在跑，没有 flaky。",
+"done": false
+}
+]
+}
+},
+{
+"id": "a13",
+"ord": 13,
+"kind": "agent",
+"ts": 1795660091,
+"text": "集成测试快跑完了：102 个里 96 个通过，没有 flaky。"
+},
+{
+"id": "u14",
+"ord": 14,
+"kind": "user",
+"ts": 1795660098,
+"text": "让 docs-writer 把文档同步一下"
+},
+{
+"id": "t15",
+"ord": 15,
+"kind": "tool",
+"ts": 1795660105,
+"tool": {
+"name": "post_message",
+"status": "done",
+"icon": "send",
+"act": [
+"Posting to @docs-writer",
+"Posted to @docs-writer"
+],
+"detail": "把 #815 之后合并的改动写进 docs/ 目录，开 PR 后告诉我编号。",
+"doing": "Posting to @docs-writer 把 #815 之后合并的改动写进 docs/ 目录，开 PR 后告诉我编号。",
+"done": "Posted to @docs-writer 把 #815 之后合并的改动写进 docs/ 目录，开 PR 后告诉我编号。",
+"summary": "#851 to board",
+"secs": 2,
+"post": "@docs-writer 把 #815 之后合并的改动写进 docs/ 目录，开 PR 后告诉我编号。"
+}
+},
+{
+"id": "t16",
+"ord": 16,
+"kind": "tool",
+"ts": 1795660112,
+"tool": {
+"name": "swarm_wait",
+"status": "done",
+"icon": "hourglass_empty",
+"act": [
+"Waiting for mentions",
+"Waited for mentions"
+],
+"detail": "after #851",
+"doing": "Waiting for mentions after #851",
+"done": "Waited for mentions after #851",
+"summary": "for @mentions after #851",
+"secs": 30
+}
+},
+{
+"id": "u17",
+"ord": 17,
+"kind": "user",
+"ts": 1795660119,
+"text": "查一下这周有哪些 issue 新开了，再看看 README 里的安装步骤还对不对"
+},
+{
+"id": "t18",
+"ord": 18,
+"kind": "thought",
+"ts": 1795660126,
+"text": "**Planning the check**\n\nNew issues come from the tracker for the last seven days; the install steps I can check against the current package.json, then I summarise both together in one short answer."
+},
+{
+"id": "t19",
+"ord": 19,
+"kind": "tool",
+"ts": 1795660133,
+"tool": {
+"name": "call_mcp_tool",
+"status": "done",
+"icon": "extension",
+"act": [
+"Listing issues",
+"Listed issues"
+],
+"detail": "Nov 19 – Nov 25",
+"doing": "Listing issues Nov 19 – Nov 25",
+"done": "Listed issues Nov 19 – Nov 25",
+"summary": "issues_list",
+"secs": 1
+}
+},
+{
+"id": "t20",
+"ord": 20,
+"kind": "tool",
+"ts": 1795660140,
+"tool": {
+"name": "read_file",
+"status": "done",
+"icon": "description",
+"act": [
+"Reading",
+"Read"
+],
+"detail": "README.md, Installation",
+"doing": "Reading README.md, Installation",
+"done": "Read README.md, Installation",
+"summary": "read_file",
+"secs": 1
+}
+},
+{
+"id": "t21",
+"ord": 21,
+"kind": "tool",
+"ts": 1795660147,
+"tool": {
+"name": "grep_search",
+"status": "done",
+"icon": "search",
+"act": [
+"Searching",
+"Searched"
+],
+"detail": "\"npm install\"",
+"doing": "Searching \"npm install\"",
+"done": "Searched \"npm install\"",
+"summary": "grep_search",
+"secs": 2
+}
+},
+{
+"id": "t22",
+"ord": 22,
+"kind": "tool",
+"ts": 1795660154,
+"tool": {
+"name": "call_mcp_tool",
+"status": "running",
+"icon": "extension",
+"act": [
+"Finding open PRs",
+"Found open PRs"
+],
+"detail": "for today",
+"doing": "Finding open PRs for today",
+"done": "Found open PRs for today",
+"summary": "pulls_list"
+}
+}
+]
+}

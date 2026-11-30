@@ -51,7 +51,6 @@ struct Shortcut: Identifiable {
     }
 
     static let newChat = Self("newChat", "New Chat", .general, "n")
-    static let newSwarm = Self("newSwarm", "New Swarm", .general, "n", [.command, .shift])
     static let quickOpen = Self("quickOpen", "Quick Open", .general, "k")
     static let searchChats = Self("searchChats", "Search Chats", .general, "f", [.command, .option])
     static let chatList = Self("chatList", "Chat List", .general, "b")
@@ -77,6 +76,8 @@ struct Shortcut: Identifiable {
     static let nextMember = Self("nextMember", "Next Member", .swarm, .downArrow, [.command, .option])
     static let previousMember = Self("previousMember", "Previous Member", .swarm, .upArrow, [.command, .option])
     static let messageMember = Self("messageMember", "Message Member", .swarm, "2", [.command, .shift])
+    static let newTab = Self("newTab", "New Web Page", .swarm, "t")
+    static let closeTab = Self("closeTab", "Close Subpage", .swarm, "w")
 
     static let send = Self("send", "Send", .message, .return, [], label: "⏎")
     static let queue = Self("queue", "Queue", .message, .return)
@@ -84,17 +85,13 @@ struct Shortcut: Identifiable {
     static let lastMessage = Self("lastMessage", "Last Message", .message, .upArrow, [], label: "↑")
     static let attach = Self("attach", "Add Photos or Files", .message, "u")
 
-    static let toggleSteps = Self("toggleSteps", "Toggle Latest Steps", .conversation, "e", [.command, .shift])
-    static let expandAll = Self("expandAll", "Expand All Steps", .conversation, .rightArrow, [.command, .option])
-    static let collapseAll = Self("collapseAll", "Collapse All Steps", .conversation, .leftArrow, [.command, .option])
 
     /// In the order of the ⌘/ panel.
     static let all: [Shortcut] = [
-        newChat, newSwarm, quickOpen, searchChats, chatList, members, details, messageBox, panel, settings,
+        newChat, quickOpen, searchChats, chatList, members, details, messageBox, panel, settings,
         nextChat, previousChat, chatN, back, forward, pin, rename, move, archive, copyID,
-        coordinator, memberN, nextMember, previousMember, messageMember,
+        coordinator, memberN, nextMember, previousMember, messageMember, newTab, closeTab,
         send, queue, stop, lastMessage, attach,
-        toggleSteps, expandAll, collapseAll,
     ]
 }
 
@@ -109,85 +106,126 @@ enum ChatCommand: Hashable {
     case members, details, focus, attach, queue, stop, messageMember
 }
 
-enum FoldCommand: Hashable {
-    case toggleLatest, expandAll, collapseAll
-}
-
 /// The keyboard's share of a window's state.
 @Observable @MainActor
 final class Keys {
     var signal: Signal<ChatCommand>?
-    var fold: Signal<FoldCommand>?
     var searchFocus = 0
-    var columns: NavigationSplitViewVisibility = .automatic
+    /// The sidebar column: shown (`.all`) or hidden (`.detailOnly`), remembered across launches.
+    /// Never `.automatic`, which came back hidden whenever iPadOS resized the scene for a snapshot.
+    var columns: NavigationSplitViewVisibility = UserDefaults.standard.bool(forKey: "sidebarHidden") ? .detailOnly : .all {
+        didSet { UserDefaults.standard.set(columns == .detailOnly, forKey: "sidebarHidden") }
+    }
+    /// Whether the split sidebar column is currently mounted on screen (for accurate ⌘B in `.automatic`).
+    var sidebarVisible = false
     var showPanel = false
     var showQuickOpen = false
     var renaming: String?
     var moving: String?
+    /// An agent's Details sheet, Change Avatar picker and New Section prompt, opened from its menu
+    /// (`AgentMenu`) wherever that was.
+    var details: String?
+    var picking: IconPickerTarget?
+    var newSectionFor: String?
     /// The new-chat screen takes the focus when it next appears.
     var focusHome = false
+    /// True when the user last interacted with (or currently focuses) the right-hand member pane.
+    var paneFocused = false
+    /// Member conversation remembered when `⌘[` leaves the right pane back to `.members`, for `⌘]`.
+    var forwardPaneMember: String?
     @ObservationIgnored var undo: UndoManager?
 
     func send(_ command: ChatCommand) { signal = Signal(value: command) }
-    func fold(_ command: FoldCommand) { fold = Signal(value: command) }
 }
 
 // MARK: Actions
 
 extension Nav {
-    /// The conversation on screen: the top of the stack, or the one picked from the list.
-    var active: String? {
-        if case .session(let id)? = path.last { return id }
-        return current
+    /// The conversation on screen: the one picked from the list.
+    var active: String? { current }
+
+    /// True when a member chat is open in the right pane and currently owns focus or last interaction.
+    var isPaneActive: Bool {
+        guard paneMember != nil else { return false }
+        if !split {
+            return drawer == .swarm
+        }
+        guard showPane else { return false }
+        if loadedPaneHost?.webView.containsFirstResponder == true { return true }
+        if rootHost.webView.containsFirstResponder { return false }
+        return keys.paneFocused
     }
 
-    /// The chat list's order: pinned, then the sections, then the rest (as `ThreadsView` draws it).
-    func order(_ model: AppModel) -> [String] {
+    /// The conversation currently targeted by keyboard shortcuts (main column or active right member pane).
+    var focusedSessionID: String? {
+        isPaneActive ? paneMember : active
+    }
+
+    /// The chat list's order as `ThreadsView` draws it: pinned, then the sections, then the rest,
+    /// each chat followed by its pinned workers. Folded sections are skipped, and the archive is left out.
+    func order(_ model: AppModel, skipFolded: Bool = true) -> [String] {
+        let folded = skipFolded
+            ? Set((UserDefaults.standard.string(forKey: "sidebarFolds") ?? "").split(separator: "\n").map(String.init))
+            : []
         let pinned = model.sessions.filter(\.isPinned)
         let rest = model.sessions.filter { !$0.isPinned }
-        let sectioned = model.sections.flatMap { s in rest.filter { $0.section == s } }
+        let sectioned = model.sections.filter { !folded.contains("section:" + $0) }
+            .flatMap { s in rest.filter { $0.section == s } }
         let loose = rest.filter { $0.section == nil || !model.sections.contains($0.section ?? "") }
-        return (pinned + sectioned + loose).map(\.id)
+        let chats = (folded.contains("pinned") ? [] : pinned) + sectioned + (folded.contains("recent") ? [] : loose)
+        return chats.flatMap { s in [s.id] + (model.pinnedWorkers[s.id] ?? []).map(\.id) }
+    }
+
+    /// Opens an entry of `order`: a pinned worker goes to the main column, as a click on its row does.
+    private func openEntry(_ id: String, _ model: AppModel) {
+        if model.pinnedWorkers.values.contains(where: { $0.contains { $0.id == id } }) {
+            openInMain(id)
+        } else {
+            open(id)
+        }
     }
 
     func stepChat(_ by: Int, _ model: AppModel) {
         let ids = order(model)
         guard !ids.isEmpty else { return }
-        guard let current, let i = ids.firstIndex(of: current) else { return open(by > 0 ? ids[0] : ids[ids.count - 1]) }
-        open(ids[(i + by + ids.count) % ids.count])
+        guard let current, let i = ids.firstIndex(of: current) else {
+            return openEntry(by > 0 ? ids[0] : ids[ids.count - 1], model)
+        }
+        openEntry(ids[(i + by + ids.count) % ids.count], model)
     }
 
     func chat(_ n: Int, _ model: AppModel) {
         let ids = order(model)
-        if n < ids.count { open(ids[n]) }
+        if n < ids.count { openEntry(ids[n], model) }
     }
 
-    func newChat(_ model: AppModel, swarm: Bool) {
-        model.newSwarm = swarm
-        if current == nil, path.isEmpty {
+    func newChat() {
+        startNewChat()
+        close()
+    }
+
+    /// Shows the new-chat screen with the cursor in its composer (the sidebar's New Chat button and ⌘N).
+    func startNewChat() {
+        if current == nil, page == nil {
+            slideClosed()
             keys.send(.focus)
         } else {
             keys.focusHome = true
             home()
         }
-        close()
     }
 
     func goBack() {
-        if path.isEmpty, paneMember != nil {
-            withAnimation(.snappy(duration: 0.25)) { pane = .members }
-            return
-        }
-        guard let last = path.last else { return }
-        keepForward = true
-        path.removeLast()
-        forward.append(last)
+        guard pane != .members else { return }
+        keys.forwardPaneMember = paneMember
+        pane = .members
     }
 
     func goForward() {
-        guard let next = forward.popLast() else { return }
-        keepForward = true
-        path.append(next)
+        if paneMember == nil, let id = keys.forwardPaneMember {
+            keys.forwardPaneMember = nil
+            showMember(id)
+        }
     }
 
     /// The coordinator and then each member that has a conversation, in the swarm's own order.
@@ -196,12 +234,27 @@ extension Nav {
         return [swarm.id] + swarm.members.compactMap(\.conversation)
     }
 
+    /// The coordinator opens as the main chat wherever it is tapped (Overview, Board, a chat link,
+    /// a shortcut). Workers, pinned or not, open as a page in the pane or the right drawer: a pin
+    /// only gives a worker a row in the chat list.
+    func opensInMain(_ conversation: String) -> Bool {
+        guard let model = appModel, let swarmID = model.swarm(for: conversation)?.id else { return false }
+        return conversation == swarmID
+    }
+
     func openMember(_ conversation: String) {
+        if conversation != current, opensInMain(conversation) {
+            openInMain(conversation)
+            return
+        }
         if split {
-            path = []
             showMember(conversation)
         } else {
-            path = conversation == current ? [] : [.session(conversation)]
+            if conversation == current {
+                slideClosed()
+                return
+            }
+            phoneOpen(.member(conversation))
         }
     }
 
@@ -228,7 +281,8 @@ extension Nav {
 
     func pin(_ model: AppModel) {
         guard let id = current, let s = model.summary(id) else { return }
-        organize(id, ["pinned": !s.isPinned], undo: ["pinned": s.isPinned], name: s.isPinned ? "Unpin" : "Pin", model)
+        organize(id, ["pinned": AppModel.pinValue(!s.isPinned)],
+                 undo: ["pinned": AppModel.pinValue(s.isPinned, at: s.pinnedAt)], name: s.isPinned ? "Unpin" : "Pin", model)
     }
 
     func archive(_ model: AppModel) {
@@ -255,9 +309,8 @@ struct SwarmCommands: Commands {
         // Plain text only: the Format menu would take ⌘B, ⌘I and ⌘U.
         CommandGroup(replacing: .textFormatting) {}
         CommandGroup(replacing: .newItem) {
-            item(.newChat) { $0.newChat(model, swarm: false) }
-            item(.newSwarm) { $0.newChat(model, swarm: true) }
-            item(.quickOpen) { $0.keys.showQuickOpen = true }
+            item(.newChat) { $0.newChat() }
+            item(.quickOpen) { $0.keys.showQuickOpen.toggle() }
             Divider()
             item(.attach) { $0.keys.send(.attach) }
         }
@@ -266,7 +319,9 @@ struct SwarmCommands: Commands {
                 if nav.hasDrawer {
                     nav.toggle()
                 } else {
-                    withAnimation { nav.keys.columns = nav.keys.columns == .detailOnly ? .all : .detailOnly }
+                    let hide = nav.keys.columns == .all
+                        || (nav.keys.columns == .automatic && nav.keys.sidebarVisible)
+                    withAnimation { nav.keys.columns = hide ? .detailOnly : .all }
                 }
             }
             item(.searchChats) { nav in
@@ -274,16 +329,12 @@ struct SwarmCommands: Commands {
                 if nav.keys.columns == .detailOnly { nav.keys.columns = .all }
                 nav.keys.searchFocus += 1
             }
-            item(.members, needs: swarm) { $0.keys.send(.members) }
+            item(.members, needs: chat) { $0.keys.send(.members) }
             item(.details, needs: chat) { $0.keys.send(.details) }
-            Divider()
-            item(.toggleSteps, needs: chat) { $0.keys.fold(.toggleLatest) }
-            item(.expandAll, needs: chat) { $0.keys.fold(.expandAll) }
-            item(.collapseAll, needs: chat) { $0.keys.fold(.collapseAll) }
         }
         CommandMenu("Chat") {
-            item(.back, needs: { !$0.path.isEmpty || $0.paneMember != nil }) { $0.goBack() }
-            item(.forward, needs: { !$0.forward.isEmpty }) { $0.goForward() }
+            item(.back, needs: { ($0.split ? $0.showPane : $0.drawer == .swarm) && $0.pane != .members }) { $0.goBack() }
+            item(.forward, needs: { $0.paneMember == nil && $0.keys.forwardPaneMember != nil }) { $0.goForward() }
             item(.nextChat) { $0.stepChat(1, model) }
             item(.previousChat) { $0.stepChat(-1, model) }
             Menu("Go to Chat") {
@@ -298,9 +349,11 @@ struct SwarmCommands: Commands {
             item(.rename, needs: picked) { $0.keys.renaming = $0.current }
             item(.move, needs: picked) { $0.keys.moving = $0.current }
             item(.archive, needs: picked) { $0.archive(model) }
-            item(.copyID, needs: chat) { UIPasteboard.general.string = $0.active }
+            item(.copyID, needs: chat) { UIPasteboard.general.string = $0.focusedSessionID }
         }
-        CommandMenu("Swarm") {
+        // Named "Agents": on Mac Catalyst a CommandMenu sharing the app's name collides with the
+        // application menu and drops both this menu and Settings… (⌘,).
+        CommandMenu("Agents") {
             item(.coordinator, needs: swarm) { $0.member(0, model) }
             Menu("Go to Member") {
                 ForEach(1..<10) { n in
@@ -313,18 +366,32 @@ struct SwarmCommands: Commands {
             item(.previousMember, needs: swarm) { $0.stepMember(-1, model) }
             Divider()
             item(.messageMember, needs: swarm) { $0.keys.send(.messageMember) }
+            Divider()
+            item(.newTab, needs: paneChat) { nav in nav.openWeb(nil, in: scopeID(nav)) }
+            item(.closeTab, needs: { nav in paneChat(nav) && nav.showPane && nav.pane != .members }) { nav in
+                if case .web(let id) = nav.pane, let scope = scopeID(nav) {
+                    nav.closeTab(.web(id), in: scope)
+                } else if nav.pane.isAgent {
+                    nav.pane = .members
+                } else {
+                    nav.closeContent()
+                }
+            }
             item(.queue) { $0.keys.send(.queue) }
             item(.messageBox) { $0.keys.send(.focus) }
             item(.stop, needs: chat) { $0.keys.send(.stop) }
         }
         CommandGroup(replacing: .help) {
-            item(.panel) { $0.keys.showPanel = true }
+            item(.panel) { $0.keys.showPanel.toggle() }
         }
     }
 
     private func chat(_ nav: Nav) -> Bool { nav.active != nil }
     private func picked(_ nav: Nav) -> Bool { nav.current != nil }
     private func swarm(_ nav: Nav) -> Bool { nav.active.flatMap { model.swarm(for: $0) } != nil }
+    private func scopeID(_ nav: Nav) -> String? { nav.active }
+    /// The right pane is available: iPad or Mac with an active conversation.
+    private func paneChat(_ nav: Nav) -> Bool { nav.split && nav.active != nil }
 
     private func item(_ s: Shortcut, needs: (Nav) -> Bool = { _ in true }, _ run: @escaping (Nav) -> Void) -> some View {
         Button(s.title) { if let nav { run(nav) } }
@@ -347,30 +414,50 @@ struct KeyboardHost: ViewModifier {
         content
             .focusedSceneValue(nav)
 #if targetEnvironment(macCatalyst)
-            .overlay {
-                if let step = nav.step {
-                    StepModal(step: step) { withAnimation(.easeOut(duration: 0.15)) { nav.step = nil } }
-                        .environment(model)
-                        .transition(.opacity)
-                }
+            .sheet(item: Binding(get: { nav.step }, set: { nav.step = $0 })) { step in
+                StepSheet(step: step).environment(model)
             }
 #endif
             .onChange(of: undo, initial: true) { _, u in keys.undo = u }
+            .onChange(of: nav.current) { _, _ in
+                keys.forwardPaneMember = nil
+                keys.paneFocused = false
+            }
+            .onChange(of: nav.showPane) { _, shown in
+                if !shown { keys.paneFocused = false }
+            }
+            .onChange(of: nav.pane) { _, pane in
+                if case .member = pane {
+                    keys.forwardPaneMember = nil
+                } else {
+                    keys.paneFocused = false
+                }
+            }
             .sheet(isPresented: $keys.showPanel) {
                 ShortcutsPanel().environment(model).environment(nav)
             }
             .sheet(isPresented: $keys.showQuickOpen) {
                 QuickOpen().environment(model).environment(nav)
             }
-            .alert("Rename", isPresented: Binding(get: { keys.renaming != nil }, set: { if !$0 { keys.renaming = nil } })) {
-                TextField("Title", text: $name)
-                Button("Cancel", role: .cancel) {}
-                Button("OK") {
-                    if let id = keys.renaming { Task { await model.organize(id, ["title": name]) } }
-                }
+            .sheet(item: Binding(get: { keys.details.map(InfoTarget.init) }, set: { keys.details = $0?.id })) { target in
+                InfoView(sessionID: target.id).environment(model).environment(nav).sheetSize()
+            }
+            .iconPicker($keys.picking)
+            .textPrompt("Rename", isPresented: Binding(get: { keys.renaming != nil }, set: { if !$0 { keys.renaming = nil } }),
+                        text: $name, placeholder: "Name") {
+                let title = name.trimmingCharacters(in: .whitespaces)
+                if let id = keys.renaming { Task { await model.organize(id, ["title": title]) } }
             }
             .onChange(of: keys.renaming) { _, id in
-                if let id { name = model.summary(id)?.title ?? "" }
+                if let id { name = AgentFacts(id: id, model: model).name }
+            }
+            .textPrompt("New Section", isPresented: Binding(get: { keys.newSectionFor != nil }, set: { if !$0 { keys.newSectionFor = nil } }),
+                        text: $name, placeholder: "Name") {
+                let section = name.trimmingCharacters(in: .whitespaces)
+                if let id = keys.newSectionFor, !section.isEmpty { nav.move(id, to: section, model) }
+            }
+            .onChange(of: keys.newSectionFor) { _, id in
+                if id != nil { name = "" }
             }
             .confirmationDialog("Move to Section", isPresented: Binding(get: { keys.moving != nil }, set: { if !$0 { keys.moving = nil } })) {
                 if let id = keys.moving {
@@ -420,7 +507,12 @@ struct ShortcutsPanel: View {
                 }
             }
         }
+#if targetEnvironment(macCatalyst)
         .frame(minWidth: 420, idealWidth: 480, minHeight: 520, idealHeight: 640)
+#else
+        .frame(idealWidth: 480, idealHeight: 600)
+        .presentationSizing(.fitted)
+#endif
     }
 }
 
@@ -438,6 +530,8 @@ struct QuickOpen: View {
         let title: String
         let detail: String?
         let member: Bool
+        let look: Look
+        let state: AgentState?
     }
 
     private var hits: [Hit] {
@@ -447,15 +541,19 @@ struct QuickOpen: View {
         let match = { (s: String) in term.isEmpty || s.localizedCaseInsensitiveContains(term) }
         var out: [Hit] = []
         if let id = nav.active, let swarm = model.swarm(for: id) {
-            for m in swarm.members where m.conversation != nil && match(m.name) {
-                out.append(Hit(id: m.conversation!, title: m.name, detail: m.activity, member: true))
+            let memberLooks = Looks.members(swarm.members)
+            for m in swarm.members where m.conversation != nil && (match(m.name) || match(m.label)) {
+                let look = memberLooks[m.name] ?? Looks.member(m)
+                out.append(Hit(id: m.conversation!, title: m.label, detail: m.activity, member: true,
+                               look: look, state: model.agentState(m)))
             }
         }
         if !onlyMembers {
             let byID = Dictionary(model.sessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            for id in nav.order(model) {
+            for id in nav.order(model, skipFolded: false) {
                 guard let s = byID[id], match(s.title) || match(s.preview) else { continue }
-                out.append(Hit(id: s.id, title: plain(s.title), detail: s.folderName, member: false))
+                out.append(Hit(id: s.id, title: plain(s.title), detail: s.folderName, member: false,
+                               look: Looks.session(s), state: model.agentState(s.id)))
             }
         }
         return Array(out.prefix(40))
@@ -478,35 +576,49 @@ struct QuickOpen: View {
                 List(Array(hits.enumerated()), id: \.element.id) { i, hit in
                     Button { picked = i; go(hits) } label: {
                         HStack(spacing: 10) {
-                            Sym(hit.member ? "hive" : "chat_bubble", size: 18).foregroundStyle(Color.ink2)
+                            AgentIcon(look: hit.look, size: 18, state: hit.state)
                             Text(hit.title).font(.ui(size: 15)).lineLimit(1)
                             Spacer(minLength: 8)
                             if let d = hit.detail { Text(plain(d)).font(.ui(size: 13)).foregroundStyle(Color.ink2).lineLimit(1) }
                         }
-                        .contentShape(.rect)
+                        .hitArea(.rect)
                     }
                     .buttonStyle(.plain)
                     .listRowBackground(i == picked ? Color.accentColor.opacity(0.18) : Color.clear)
                     .id(hit.id)
                 }
                 .listStyle(.plain)
+                .overlay {
+                    if hits.isEmpty { ContentUnavailableView.search(text: query) }
+                }
                 .onChange(of: picked) { _, p in if p < hits.count { proxy.scrollTo(hits[p].id) } }
             }
         }
+        .onKeyPress(.downArrow) { picked = min(picked + 1, max(hits.count - 1, 0)); return .handled }
+        .onKeyPress(.upArrow) { picked = max(picked - 1, 0); return .handled }
         .background {
             // Esc closes it wherever the focus is.
             Button("Close") { dismiss() }.keyboardShortcut(.cancelAction).hidden()
         }
         .onChange(of: query) { _, _ in picked = 0 }
         .onAppear { focused = true }
+#if targetEnvironment(macCatalyst)
         .frame(minWidth: 520, idealWidth: 560, minHeight: 420, idealHeight: 460)
+#else
+        .frame(idealWidth: 540, idealHeight: 440)
+        .presentationSizing(.fitted)
+#endif
     }
 
     private func go(_ hits: [Hit]) {
         guard picked < hits.count else { return }
         let hit = hits[picked]
-        if hit.member { nav.openMember(hit.id) } else { nav.open(hit.id) }
-        nav.close()
+        if hit.member {
+            nav.openMember(hit.id)
+        } else {
+            nav.open(hit.id)
+            nav.close()
+        }
         dismiss()
     }
 }

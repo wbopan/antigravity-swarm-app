@@ -1,160 +1,224 @@
 import SwiftUI
 
-/// A swarm's members grouped by what they are doing, and its board.
+/// iPhone full-width right drawer: a push stack of pages over the Overview (`Nav.phoneStack`).
+/// A page opened from the drawer slides in from the right over the one below it; Back or a swipe
+/// from the left edge (driven by `RootView`'s drawer gesture through `Nav.phonePop`) slides it off
+/// again. Only the top page and the one under it are on screen.
 struct MembersView: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
-    let swarmID: String
+    let swarmID: String?
+    let scopeID: String
     let current: String
-    /// In the pane beside the conversation rather than in a sheet: the tab lives on `Nav`.
-    var embedded = false
     let open: (Member) -> Void
-    @State private var ownTab = 0
-    @State private var boardSeen = false
 
-    private var tab: Int {
-        get { embedded ? (nav.pane == .board ? 1 : 0) : ownTab }
-        nonmutating set {
-            if embedded { nav.pane = newValue == 1 ? .board : .members } else { ownTab = newValue }
-        }
+    static let topBarHorizontalPad: CGFloat = 16
+    static let topBarTopPad: CGFloat = 0
+    static let topBarBottomPad: CGFloat = 6
+    static var topBarHeight: CGFloat { PaneSafariBar.circleSize + topBarTopPad + topBarBottomPad }
+
+    @State private var boardScrollTop = 0
+
+    private var swarm: SwarmDetail? {
+        swarmID.flatMap { model.swarms[$0] }
     }
 
-    private var swarm: SwarmDetail? { model.swarms[swarmID] }
-
-#if targetEnvironment(macCatalyst)
-    /// Room for the sheet's close button on the Mac.
-    private static let closeRoom: CGFloat = 60
-#else
-    private static let closeRoom: CGFloat = 20
-#endif
-
-    static let groups: [(title: String, states: Set<String>)] = [
-        ("Needs you", ["asking"]),
-        ("Working", ["working"]),
-        ("Idle", ["waiting"]),
-        ("Stopped", ["stopped", "killed"]),
-    ]
+    /// The stack as drawn: the Overview at the bottom (unless the pages were opened over the
+    /// chat), then the pushed pages; only the top two are kept on screen.
+    private var layers: [Nav.Pane] {
+        let all = (nav.phoneStackOverChat ? [] : [Nav.Pane.members]) + nav.phoneStack
+        return Array((all.isEmpty ? [.members] : all).suffix(2))
+    }
 
     var body: some View {
-        // Both lists stay built once seen, so switching tabs only shows the other one instead of
-        // laying out every board post again.
-        ZStack {
-            members.layer(visible: tab == 0)
-            if boardSeen || tab == 1 { board.layer(visible: tab == 1) }
-        }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(Color.paper)
-        .task(id: swarmID) {
-            model.prefetchWorkers(for: swarmID, excluding: current)
-            if swarm?.board.isEmpty ?? true { await model.ensureSwarm(swarmID) }
-        }
-        .onChange(of: tab) { _, next in
-            if next == 1 { boardSeen = true }
-            if next == 1, swarm?.board.isEmpty ?? true {
-                Task { await model.ensureSwarm(swarmID) }
-            }
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            Picker("View", selection: Binding(get: { tab }, set: { tab = $0 })) {
-                Text("Agents").tag(0)
-                Text("Board \(swarm?.board.count ?? 0)").tag(1)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.leading, embedded ? 12 : 20)
-            .padding(.trailing, embedded ? 12 : Self.closeRoom)
-            .padding(.top, embedded ? 10 : 22)
-            .padding(.bottom, 8)
-            .background(Color.paper)
-        }
-    }
-
-    private var members: some View {
-        let all = swarm?.members ?? []
-        return List {
-            if let coord = model.summary(swarmID), current != swarmID {
-                Section {
-                    Button { open(Member(name: coord.title, conversation: swarmID, state: coord.working ? "working" : "waiting")) } label: {
-                        MemberRow(member: Member(name: "coordinator", conversation: swarmID, state: coord.working ? "working" : "waiting",
-                                                 lastPost: nil, activity: coord.title, updated: coord.updated))
-                    }
-                    .buttonStyle(.plain)
-                    .listRowBackground(Color.paper)
-                    .listRowSeparator(.hidden)
-                }
-            }
-            ForEach(Self.groups, id: \.title) { group in
-                let rows = all.filter { group.states.contains($0.state) }
-                if !rows.isEmpty {
-                    Section {
-                        ForEach(rows) { m in
-                            Button { open(m) } label: { MemberRow(member: m) }
-                                .buttonStyle(.plain)
-                                .listRowBackground(m.conversation == current ? Color.bubble : Color.paper)
-                                .listRowSeparator(.hidden)
+        GeometryReader { geo in
+            let width = geo.size.width
+            let layers = self.layers
+            let top = layers.last ?? .members
+            let pop = nav.phonePop
+            ZStack(alignment: .top) {
+                ForEach(Array(layers.enumerated()), id: \.element) { index, page in
+                    let isTop = index == layers.count - 1
+                    let stacked = layers.count > 1
+                    layer(page, top: top, isTop: isTop)
+                        .frame(width: width, height: geo.size.height)
+                        .background(Color.paper.ignoresSafeArea())
+                        .overlay {
+                            if stacked, !isTop {
+                                Color.black.opacity(0.08 * (1 - pop))
+                                    .ignoresSafeArea()
+                                    .allowsHitTesting(false)
+                            }
                         }
-                    } header: {
-                        Text("\(group.title) \(rows.count)").font(.ui(size: 14)).foregroundStyle(Color.ink2).textCase(nil)
-                    }
+                        // A shade along the page's left edge while it slides (not `.shadow`, which
+                        // renders the subtree as one effect layer and leaves a web view in it blank).
+                        .overlay(alignment: .leading) {
+                            if stacked, isTop, pop > 0 {
+                                LinearGradient(colors: [.black.opacity(0), .black.opacity(0.12)],
+                                               startPoint: .trailing, endPoint: .leading)
+                                    .frame(width: 14)
+                                    .offset(x: -14)
+                                    .ignoresSafeArea()
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .offset(x: stacked ? (isTop ? width * pop : -width * 0.3 * (1 - pop)) : 0)
+                        .allowsHitTesting(isTop && pop == 0)
+                        .accessibilityHidden(!isTop)
+                        .zIndex(Double(index))
                 }
+            }
+            .frame(width: width, height: geo.size.height, alignment: .top)
+            .clipped()
+        }
+        .background(Color.paper.ignoresSafeArea())
+        .onChange(of: scopeID) { _, _ in
+            if nav.pane != .members { nav.resetPhonePane(afterSlide: true) }
+        }
+    }
+
+    @ViewBuilder
+    private func layer(_ page: Nav.Pane, top: Nav.Pane, isTop: Bool) -> some View {
+        switch page {
+        case .members:
+            PaneOverviewView(
+                swarm: swarm,
+                scopeID: scopeID,
+                current: current,
+                topPadding: Self.topBarHeight + 4,
+                onOpenBoard: { nav.pane = .board },
+                onOpenMember: open
+            )
+            .overlay(alignment: .top) {
+                topBar(overview: true) { PaneTitle(text: "Overview") }
+            }
+            .overlay(alignment: .bottom) { bottomHomeIndicatorFade }
+        case .board:
+            if let swarm {
+                BoardPane(
+                    swarm: swarm,
+                    scopeID: scopeID,
+                    topPadding: Self.topBarHeight + 6,
+                    scrollTopTrigger: boardScrollTop
+                )
+                .overlay(alignment: .top) { topBar { PaneBoardCapsule { boardScrollTop += 1 } } }
+                .overlay(alignment: .bottom) { bottomHomeIndicatorFade }
+            } else {
+                Color.paper
+            }
+        case .member(let id):
+            // Two worker pages share the drawer's one worker web view: the one underneath is blank.
+            if !isTop, case .member = top {
+                Color.paper
+            } else {
+                PhoneMemberPane(swarm: swarm, conversation: id)
+                    .overlay(alignment: .top) { topBar { workerCapsule(conversationID: id) } }
+            }
+        case .web(let id):
+            if let tab = nav.webTabs[id] {
+                PhoneWebPage(tab: tab, scopeID: scopeID)
+            } else {
+                Color.paper
+            }
+        case .artifact(let relPath):
+            PhoneArtifactPage(sessionID: nav.artifactSessionID ?? scopeID, relPath: relPath, scopeID: scopeID)
+        case .file(let ref):
+            PhoneFilePage(ref: ref, scopeID: scopeID)
+        case .reel:
+            if let swarm {
+                PhoneReelPage(swarm: swarm, scopeID: scopeID)
+            } else {
+                Color.paper
             }
         }
     }
 
-    private var board: some View {
-        let posts = (swarm?.board ?? []).reversed()
-        return List(Array(posts)) { post in
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text("#\(post.seq)").font(.ui(size: 13, design: .monospaced)).foregroundStyle(Color.ink2)
-                    Text(post.agent).font(.ui(size: 15, weight: .semibold))
-                    Spacer()
-                    if let time = post.time {
-                        Text(String(time.dropFirst(11).prefix(5))).font(.ui(size: 13)).foregroundStyle(Color.ink2)
-                    }
+    /// What Back on a page reveals: the page under it, the Overview, or the chat.
+    private var backLabel: String {
+        guard nav.phonePopsInDrawer else { return "Back to Chat" }
+        return nav.phoneStack.count >= 2 ? "Back" : "Back to Overview"
+    }
+
+    private func topBar<Center: View>(overview isOverview: Bool = false, @ViewBuilder center: () -> Center) -> some View {
+        ZStack {
+            HStack(spacing: 8) {
+                Button {
+                    if isOverview { nav.close() } else { nav.phoneBack() }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: PaneSafariBar.iconSize, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: PaneSafariBar.circleSize, height: PaneSafariBar.circleSize)
+                        .glassControl(.circle)
                 }
-                MarkdownText(text: post.text, size: 15)
+                .buttonStyle(.plain)
+                .accessibilityLabel(isOverview ? "Back to Chat" : backLabel)
+
+                Spacer(minLength: 0)
+
+                if isOverview {
+                    PaneOverviewAddMenu(scopeID: scopeID, titlebarInteractive: false)
+                }
+
+                PaneSidebarToggle()
             }
-            .padding(.vertical, 6)
-            .listRowBackground(Color.paper)
+
+            center()
+                .padding(.horizontal, isOverview ? (PaneSafariBar.circleSize * 2 + 20) : (PaneSafariBar.circleSize + 12))
         }
+        .padding(.horizontal, Self.topBarHorizontalPad)
+        .padding(.top, Self.topBarTopPad)
+        .padding(.bottom, Self.topBarBottomPad)
+        .frame(height: Self.topBarHeight)
+    }
+
+    private func workerCapsule(conversationID id: String) -> some View {
+        let member = swarm?.members.first(where: { $0.conversation == id })
+            ?? model.member(for: id)?.member
+        let name = member?.label ?? model.summary(id).map { plain($0.title) } ?? "Agent"
+        return ChatHeader(
+            title: name, id: id, height: PaneSafariBar.circleSize, fontSize: 15,
+            titlebarInteractive: false
+        )
+    }
+
+    private var bottomHomeIndicatorFade: some View {
+        LinearGradient(
+            colors: [Color.paper.opacity(0), Color.paper.opacity(0.9), Color.paper],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .frame(height: 34)
+        .allowsHitTesting(false)
+        .ignoresSafeArea(.container, edges: .bottom)
     }
 }
 
-private extension View {
-    func layer(visible: Bool) -> some View {
-        opacity(visible ? 1 : 0)
-            .allowsHitTesting(visible)
-            .accessibilityHidden(!visible)
-    }
-}
+/// Compact iPhone in-place worker conversation hosted on `nav.paneHost` (strictly isolated from
+/// `nav.rootHost`) scrolling cleanly underneath `MembersView.topBar`.
+private struct PhoneMemberPane: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Nav.self) private var nav
+    let swarm: SwarmDetail?
+    let conversation: String
 
-struct MemberRow: View {
-    let member: Member
+    private func applyInsets() {
+        nav.paneHost.minTopClearance = 0
+        nav.paneHost.topInset = Double(MembersView.topBarHeight + 6)
+    }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            StateGlyph(member: member.state, name: member.name).padding(.top, 2)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(member.name).font(.ui(size: 17, weight: .semibold))
-                    .foregroundStyle(["stopped", "killed"].contains(member.state) ? Color.ink2 : Color.primary)
-                if let line {
-                    Text(plain(line)).font(.ui(size: 14)).foregroundStyle(Color.ink2).lineLimit(2)
-                }
-            }
-            Spacer(minLength: 8)
-            if let u = member.updated, u > 0 {
-                Text(ago(u)).font(.ui(size: 14)).foregroundStyle(Color.ink2).padding(.top, 2)
+        ChatView(
+            sessionID: conversation,
+            sharedHost: nav.paneHost,
+            inPane: true
+        )
+        .onAppear { applyInsets() }
+        .onChange(of: conversation) { _, _ in applyInsets() }
+        .task(id: swarm?.id ?? conversation) {
+            if let swarm, swarm.board.isEmpty {
+                await model.ensureSwarm(swarm.id)
             }
         }
-        .padding(.vertical, 8)
-        .contentShape(.rect)
-    }
-
-    private var line: String? {
-        if member.state == "working", let a = member.activity { return a }
-        if let post = member.lastPost { return "#\(post.seq) " + post.text.replacingOccurrences(of: "\n", with: " ") }
-        return member.activity
     }
 }

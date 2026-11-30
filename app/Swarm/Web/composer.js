@@ -11,8 +11,17 @@
   const PNG_TRANSPARENT_LIMIT = 1_200_000;
 
   const esc = (s) => window.SwarmMarkdown.escapeHtml(s);
-  const sym = (name, size = 18) =>
-    `<span class="sym" style="--sym-url:url('symbols/${esc(name)}.svg');--sym-size:${size}px"></span>`;
+  // Material Symbols by name, drawn with the bundled font's ligatures; unknown names draw `build`.
+  const sym = (name, size = 18) => {
+    const known = !window.SWARM_ICONS || window.SWARM_ICONS.has(name);
+    return `<span class="sym" style="--sym-size:${size}px" aria-hidden="true">${esc(name && known ? name : "build")}</span>`;
+  };
+  // System SF Symbols delivered as @3x alpha-mask PNGs from UIImage(systemName:) in native builds,
+  // with Apple-proportioned SVG mask fallbacks in standalone Playwright previews.
+  const sfIcon = (name, size = 17) => {
+    const key = String(name || "").replace(/[^a-z0-9]+/gi, "-");
+    return `<span class="sf-icon" data-sf="${esc(name)}" style="--sf-size:${size}px;--sf-mask:var(--sf-mask-${key})" aria-hidden="true"></span>`;
+  };
 
   function folderBasename(path) {
     if (!path) return "Home";
@@ -206,20 +215,31 @@
     return joined.length > 4000 ? joined.slice(0, 4000) : joined;
   }
 
-  function formatQuotedMessage(quoteText, bodyText) {
-    const cleanQuote = normalizeQuoteText(quoteText);
-    if (!cleanQuote) return bodyText;
-    const quoted = cleanQuote.split("\n").map((line) => (line.length ? `> ${line}` : ">")).join("\n");
-    return bodyText ? `${quoted}\n\n${bodyText}` : quoted;
+  // Reply puts "> " lines in the draft with the caret on the line under them, as in mail. Markdown
+  // would read a line typed right under a quote as part of it, so a blank line goes in between on send.
+  function quoteLines(raw) {
+    const clean = normalizeQuoteText(raw);
+    return clean ? clean.split("\n").map((line) => (line.length ? `> ${line}` : ">")).join("\n") : "";
+  }
+  function closeQuotes(text) {
+    return text.replace(/^(>.*)\n(?=[^>\n])/gm, "$1\n\n");
   }
 
   function createComposer(opts) {
     const dock = opts.dock;
+    const slot = opts.slot || dock;
+    const mask = opts.mask || null;
     const dropRing = opts.dropRing;
     const post = opts.post;
+    // Stop goes through the page, which shows it on the button and the reasoning card at once.
+    const stop = opts.onStop || (() => post({ action: "stop", sessionId: state.sessionId }));
+    const isNative = Boolean(opts.isNative);
     const getPlatform = opts.getPlatform;
+    const hasHardwareKeyboard = opts.hasHardwareKeyboard || (() => getPlatform() === "mac");
     const getLastUserText = opts.getLastUserText;
+    const getSafeTop = opts.getSafeTop || (() => 0);
     const onHeightChange = opts.onHeightChange;
+    const fetchJSON = opts.fetchJSON || ((path) => fetch(path).then((r) => (r.ok ? r.json() : null)));
 
     let state = {
       screen: "none", // "chat" | "home" | "none"
@@ -228,6 +248,7 @@
       working: false,
       sending: false,
       readOnly: false,
+      readOnlyText: "",
       model: null,
       models: [],
       target: null,
@@ -235,21 +256,44 @@
       homeMode: "chat",
       folders: [],
       selectedFolder: null,
+      // The new chat's engines ([{mode, name, models, model}]).
+      engines: [],
+      // A chat's engine and folder, shown in the toolbar.
+      engine: "",
+      folderLabel: "",
+      members: [],
       error: null,
     };
 
+    // The browser's floating picker: null, or { kind: "model" | "location", page: "root" | <mode> }.
+    let picker = null;
+    let pickerDir = 0; // 1 pushing a page, -1 going back: the page slides in from that side
+    let inputFocused = false;
+    let blurTimer = null;
+    let lastTargetKey = "";
+
     let attachments = [];
-    let quote = null;
     let openMenu = null; // "plus" | "model" | "folder" | null
     let errorText = null;
+    let errorClearTimer = null;
     let draftTimer = null;
     let dragDepth = 0;
+
+    // The / and @ menus. Commands and skills come from agy itself (the runner relays its
+    // available_commands_update), files and folders from the conversation's folder.
+    let complete = null; // { kind: "slash" | "mention", node, start, query, items, index }
+    let completeSeq = 0;
+    let completeTimer = null;
+    let completeDismissed = null; // "kind:start:node" of a menu closed with Escape
+    let commandCache = { key: null, at: 0, list: [] };
+    let mentions = []; // [{ label: "@src/a.py", abs: "/Users/.../src/a.py" }] picked into the draft
 
     // Persistent input node so typing / IME composition is never interrupted
     let inputEl = null;
     let composing = false;
     let compositionEndedAt = 0;
     let killBuffer = "";
+    let lastWasKill = false;
     // Last markup written to each chrome element, so unchanged state is never rewritten
     const written = new WeakMap();
 
@@ -259,10 +303,10 @@
       el.innerHTML = html;
     }
 
-    // macOS Cocoa text bindings (Emacs-style Control keys), which WebKit in
-    // Mac Catalyst does not apply to contenteditable on its own.
+    // macOS / iPadOS hardware keyboard Cocoa text bindings (Emacs-style Control keys),
+    // which WebKit does not apply to contenteditable on its own.
     function emacsBinding(e) {
-      if (!e.ctrlKey || e.metaKey || e.altKey || getPlatform() !== "mac") return false;
+      if (!e.ctrlKey || e.metaKey || e.altKey || !hasHardwareKeyboard()) return false;
       const k = (e.code && /^Key[A-Z]$/.test(e.code)) ? e.code.slice(3).toLowerCase() : String(e.key || "").toLowerCase();
       const sel = window.getSelection();
       if (!sel || !sel.rangeCount) return false;
@@ -292,7 +336,8 @@
           if (sel.isCollapsed) sel.modify("extend", "forward", "character");
           const text = sel.toString();
           if (!text) return true;
-          killBuffer = text;
+          killBuffer = lastWasKill ? (killBuffer + text) : text;
+          lastWasKill = true;
           document.execCommand("delete");
           return true;
         }
@@ -336,7 +381,8 @@
       let t = inputEl.innerText || inputEl.textContent || "";
       // WebKit leaves a single trailing newline in empty contenteditable
       if (t === "\n") t = "";
-      return t.replace(/\r\n?/g, "\n");
+      // The zero-width space after a quote holds the empty line the caret sits on (insertQuote).
+      return t.replace(/\r\n?/g, "\n").replace(/\u200b/g, "");
     }
 
     function setText(value) {
@@ -362,9 +408,20 @@
       return getText().trim().length > 0 || attachments.length > 0;
     }
 
-    function showError(msg) {
+    function showError(msg, autoClearMs = 0) {
+      clearTimeout(errorClearTimer);
+      errorClearTimer = null;
       errorText = msg || null;
       renderError();
+      if (errorText && autoClearMs > 0) {
+        errorClearTimer = setTimeout(() => {
+          errorClearTimer = null;
+          if (errorText === msg) {
+            errorText = null;
+            renderError();
+          }
+        }, autoClearMs);
+      }
     }
 
     function renderError() {
@@ -381,12 +438,14 @@
     }
 
     function scheduleDraftSync() {
-      if (state.screen !== "chat" || !state.sessionId) return;
+      if (state.screen !== "chat" && state.screen !== "home") return;
+      if (state.screen === "chat" && !state.sessionId) return;
       clearTimeout(draftTimer);
-      const sid = state.sessionId;
+      const screen = state.screen;
+      const sid = screen === "home" ? "" : state.sessionId;
       draftTimer = setTimeout(() => {
         draftTimer = null;
-        if (state.screen === "chat" && state.sessionId === sid) {
+        if (state.screen === screen && (screen === "home" || state.sessionId === sid)) {
           post({ action: "draftChanged", sessionId: sid, text: getText() });
         }
       }, 150);
@@ -395,37 +454,23 @@
     function clearDraft() {
       clearTimeout(draftTimer);
       draftTimer = null;
+      lastWasKill = false;
       state.sending = false;
-      quote = null;
       setText("");
       attachments = [];
       errorText = null;
-      renderQuote();
       renderAttachments();
       renderError();
       syncActionButton();
     }
 
-    function renderQuote() {
-      const slot = dock.querySelector(".composer-quote");
-      if (!slot) return;
-      if (!quote || state.screen !== "chat") {
-        slot.innerHTML = "";
-        slot.hidden = true;
-        return;
-      }
-      slot.hidden = false;
-      slot.innerHTML = `<span class="composer-quote-bar"></span>` +
-        `<span class="composer-quote-icon">${sym("reply", 15)}</span>` +
-        `<span class="composer-quote-text">${esc(quote)}</span>` +
-        `<button class="composer-quote-clear" type="button" data-clear-quote="1" aria-label="Remove quote">${sym("close", 15)}</button>`;
-    }
-
     function submit(mode) {
       if (state.readOnly || state.sending) return;
-      const rawText = getText().trim();
+      const rawText = expandMentions(getText().trim());
       if (!rawText && attachments.length === 0) return;
-      const text = state.screen === "chat" ? formatQuotedMessage(quote, rawText) : rawText;
+      closeComplete();
+      mentions = [];
+      const text = closeQuotes(rawText);
       const payloadAtts = attachments.map((a) => {
         const out = { name: a.name, mime: a.mime };
         if (a.id) out.id = a.id;
@@ -452,14 +497,15 @@
 
       if (state.screen === "chat") {
         const sid = state.sessionId;
+        const lead = leadingMember(text);
         const msg = {
           action: "send",
           sessionId: sid,
-          text,
+          text: lead ? lead.rest : text,
           mode: sendMode,
           attachments: payloadAtts,
         };
-        if (state.target && state.target.id) msg.targetId = state.target.id;
+        if (lead) msg.targetId = lead.member.conversation;
         post(msg);
         clearDraft();
         if (sid) post({ action: "draftChanged", sessionId: sid, text: "" });
@@ -542,36 +588,169 @@
         btn.disabled = true;
         btn.dataset.kind = "sending";
         btn.setAttribute("aria-label", "Sending");
-        btn.innerHTML = `<span class="spinner sm" style="--spin-color:#ffffff;border-color:rgba(255,255,255,.35);border-top-color:#ffffff"></span>`;
+        btn.innerHTML = `<span class="spinner sm"></span>`;
         return;
       }
       const ready = canSendNow();
       if (state.screen === "chat" && state.working && !ready) {
         btn.className = "send-btn stop";
-        btn.disabled = false;
+        btn.disabled = Boolean(state.stopping);
         btn.dataset.kind = "stop";
-        btn.setAttribute("aria-label", "Stop");
-        btn.innerHTML = sym("stop", 18);
+        btn.setAttribute("aria-label", state.stopping ? "Stopping" : "Stop");
+        btn.innerHTML = state.stopping ? `<span class="spinner sm"></span>` : sfIcon("stop.fill", 13);
       } else {
         btn.className = `send-btn${ready ? " ready" : ""}`;
         btn.disabled = !ready;
         btn.dataset.kind = "send";
         btn.setAttribute("aria-label", "Send");
-        btn.innerHTML = sym("arrow_upward", 20);
+        btn.innerHTML = sfIcon("paperplane.fill", 22);
+      }
+    }
+
+    function positionMenu(menu) {
+      if (!menu || menu.hidden) return;
+      const vv = window.visualViewport;
+      const vw = vv ? vv.width : window.innerWidth;
+      const vh = vv ? vv.height : window.innerHeight;
+      const pad = 8;
+
+      menu.style.transform = "";
+      const anchor = menu.parentElement;
+      const anchorTop = anchor ? anchor.getBoundingClientRect().top : vh;
+      const availH = Math.max(120, Math.floor(anchorTop - getSafeTop() - 16));
+      menu.style.maxHeight = `${Math.min(260, availH)}px`;
+
+      const r = menu.getBoundingClientRect();
+      let dx = 0;
+      if (r.right > vw - pad) dx = (vw - pad) - r.right;
+      if (r.left + dx < pad) dx = pad - r.left;
+      if (dx) menu.style.transform = `translateX(${Math.round(dx)}px)`;
+    }
+
+    // In the app the + and folder menus are the system's own (UIMenu, an NSMenu on the Mac): the page
+    // hands native the rows of its hidden pop-menu and where the button is, and native answers with
+    // menuPick and the row's index, which clicks that row here. A plain browser keeps the web menu.
+    const nativeMenus = Boolean(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.swarm);
+
+    function menuRows(name) {
+      const menu = dock.querySelector(`.pop-menu[data-menu="${name}"]`);
+      return menu ? Array.from(menu.querySelectorAll(".pop-item")) : [];
+    }
+
+    function openNativeMenu(name) {
+      const btn = dock.querySelector(`[data-menu-toggle="${name}"]`);
+      if (!btn) return;
+      const r = btn.getBoundingClientRect();
+      const items = menuRows(name).map((b, index) => ({
+        index,
+        title: (b.querySelector(".pop-item-label")?.textContent || "").trim(),
+        subtitle: (b.querySelector(".pop-item-value")?.textContent || "").trim() || undefined,
+        icon: b.dataset.sf || undefined,
+        checked: b.classList.contains("selected") || undefined,
+        hidden: b.hidden,
+      })).filter((i) => !i.hidden && i.title);
+      if (!items.length) return;
+      post({
+        action: "menu",
+        menu: name,
+        rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+        items,
+      });
+    }
+
+    function pickMenu(name, index, id) {
+      if (name === "picker") return pickNativePicker(id);
+      const row = menuRows(name)[index];
+      if (row) row.click();
+    }
+
+    // In the app the model and location pickers are the system's menu, like +: engine, then effort
+    // and model; the folder.
+    function nativePickerItems(kind) {
+      const modelRows = (models, selected, mode) => {
+        const families = groupModels(models);
+        let family = null;
+        let variant = null;
+        for (const f of families) {
+          const v = f.variants.find((x) => x.id === selected);
+          if (v) { family = f; variant = v; }
+        }
+        const rows = [];
+        if (variant && family.variants.length > 1) {
+          rows.push({ inline: true, title: "", children: family.variants.map((v) => ({
+            id: JSON.stringify(["model", mode, v.id]), title: effortLabel(v.effort) || "Default", checked: v.id === selected,
+          })) });
+        }
+        rows.push({ inline: true, title: "", children: families.map((f) => ({
+          id: JSON.stringify(["family", mode, f.name]), title: f.name, checked: f === family,
+        })) });
+        return rows;
+      };
+      if (kind === "model") {
+        if (state.screen !== "home") return modelRows(state.models, state.model, currentEngineMode());
+        const engines = enginesList();
+        if (engines.length === 1) return modelRows(state.models, state.model, state.homeMode);
+        return engines.map((e) => {
+          const current = e.mode === state.homeMode;
+          const selected = current ? state.model : e.model;
+          return {
+            title: e.name,
+            subtitle: modelLabel(current ? state.models : e.models, selected) || undefined,
+            icon: e.mode === "claude" ? "asterisk" : "sparkle",
+            children: modelRows(current ? state.models : e.models, selected, e.mode),
+          };
+        });
+      }
+      const folderRow = (f) => ({
+        id: JSON.stringify(["folder", f.path]),
+        title: f.name,
+        icon: f.home ? "house" : "folder",
+        checked: (state.selectedFolder || "") === f.path,
+      });
+      return locations().map(folderRow);
+    }
+
+    function openNativePicker(kind) {
+      const chip = dock.querySelector(`[data-picker='${kind}']`);
+      if (!chip) return;
+      const r = chip.getBoundingClientRect();
+      post({
+        action: "menu",
+        menu: "picker",
+        rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+        items: nativePickerItems(kind),
+      });
+    }
+
+    function pickNativePicker(id) {
+      let pick;
+      try { pick = JSON.parse(id); } catch { return; }
+      if (!Array.isArray(pick)) return;
+      if (pick[0] === "folder") {
+        state.selectedFolder = pick[1] || null;
+        post({ action: "setFolder", folder: state.selectedFolder || "" });
+        renderChips();
+        return;
+      }
+      const [what, mode, value] = pick;
+      if (what === "model") return pickModelFrom(mode, value);
+      if (what === "family") {
+        const e = state.screen === "home" ? enginesList().find((x) => x.mode === mode) : null;
+        const models = e && mode !== state.homeMode ? e.models : state.models;
+        const current = state.screen !== "home" || mode === state.homeMode ? state.model : (e && e.model);
+        pickModelFrom(mode, familyVariant(models, value, current));
       }
     }
 
     function setOpenMenu(name) {
       openMenu = openMenu === name ? null : name;
-      if (effortOpen && openMenu !== "model") setEffortOpen(false);
       dock.querySelectorAll(".pop-menu").forEach((m) => {
-        m.hidden = m.dataset.menu !== openMenu;
+        const show = m.dataset.menu === openMenu;
+        m.hidden = !show;
+        if (show) positionMenu(m);
+        else m.style.transform = "";
       });
     }
-
-    // Mac and iPad open effort as a submenu beside the model list; iPhone shows it inline.
-    const wideMenus = () => window.innerWidth >= 560;
-    let effortOpen = false;
 
     function currentChoice() {
       const families = groupModels(state.models);
@@ -584,204 +763,597 @@
     }
 
     function pickModel(id) {
-      if (!id || id === state.model) {
-        setOpenMenu(null);
-        return;
-      }
+      if (!id || id === state.model) return;
       state.model = id;
-      setOpenMenu(null);
       renderMenusAndChrome();
       post({ action: "setModel", sessionId: state.sessionId || undefined, model: id });
     }
 
-    function modelMenuHTML(choice) {
-      const { families, family, variant } = choice;
-      const list = families.map((f, i) => {
-        const sel = f === family;
-        return `<button class="pop-item${sel ? " selected" : ""}" type="button" data-pick-family="${i}">` +
-          `<span class="pop-item-label">${esc(f.name)}</span>` +
-          `<span class="pop-check">${sym("check", 16)}</span></button>`;
-      }).join("");
-      let effort = "";
-      const efforts = family.variants.filter((v) => v.effort);
-      if (efforts.length > 0) {
-        if (wideMenus()) {
-          const many = efforts.length > 1;
-          effort = `<div class="pop-sep"></div>` +
-            `<button class="pop-item effort-row${effortOpen ? " open" : ""}" type="button" ${many ? 'data-effort-toggle="1"' : "disabled"}>` +
-            `<span class="pop-item-label">Effort</span>` +
-            `<span class="pop-value">${esc(effortLabel(variant.effort))}</span>` +
-            (many ? sym("chevron_right", 16) : "") + `</button>` +
-            `<div class="effort-menu" ${effortOpen && many ? "" : "hidden"}>` +
-            `<div class="effort-hint">Higher effort thinks longer and uses quota faster.</div>` +
-            efforts.map((v) => `<button class="pop-item${v.id === variant.id ? " selected" : ""}" type="button" data-pick-effort="${esc(v.id)}">` +
-              `<span class="pop-item-label">${esc(effortLabel(v.effort))}</span>` +
-              `<span class="pop-check">${sym("check", 16)}</span></button>`).join("") +
-            `</div>`;
-        } else {
-          effort = `<div class="pop-sep"></div>` +
-            `<div class="effort-inline"><span class="effort-title">Effort</span>` +
-            `<div class="effort-seg" role="radiogroup" aria-label="Effort">` +
-            efforts.map((v) => `<button type="button" role="radio" aria-checked="${v.id === variant.id}" class="${v.id === variant.id ? "on" : ""}" data-pick-effort="${esc(v.id)}">${esc(effortLabel(v.effort))}</button>`).join("") +
-            `</div></div>`;
-        }
+    function repositionMenus() {
+      if (openMenu) {
+        const active = dock.querySelector(`.pop-menu[data-menu="${openMenu}"]`);
+        if (active && !active.hidden) positionMenu(active);
       }
-      return `<div class="model-list">${list}</div>${effort}`;
     }
 
-    // Opening the submenu only flips visibility, so the model list under the pointer is never rebuilt.
-    function setEffortOpen(open) {
-      effortOpen = open;
-      const menu = dock.querySelector(".effort-menu");
-      const row = dock.querySelector(".effort-row");
-      if (menu) menu.hidden = !open;
-      if (row) row.classList.toggle("open", open);
-      placeEffortMenu();
+    // ---- Toolbar chips and their pickers ----
+
+    const isPhone = () => document.documentElement.dataset.phone === "1";
+
+    // Where a new chat runs: the home folder, then the runner's recent folders.
+    function locations() {
+      const list = [{ path: "", name: "Home", home: true }];
+      for (const raw of state.folders || []) {
+        const f = typeof raw === "string" ? { path: raw, name: folderBasename(raw) } : raw;
+        list.push({ path: f.path || "", name: String(f.name || folderBasename(f.path || "")) });
+      }
+      return list;
     }
 
-    function placeEffortMenu() {
-      const menu = dock.querySelector(".effort-menu");
-      if (!menu || menu.hidden) return;
-      menu.classList.remove("flip");
-      const r = menu.getBoundingClientRect();
-      if (r.right > window.innerWidth - 8) menu.classList.add("flip");
+    function selectedLocation() {
+      const all = locations();
+      return all.find((x) => x.path === (state.selectedFolder || "")) || all[0];
+    }
+
+    // The toolbar names a model without its maker and generation: "Gemini 4 Neon" is "Neon",
+    // "Sonnet 5.5" is "Sonnet".
+    function shortFamily(name) {
+      const short = String(name || "").replace(/^(Gemini|Claude)\s+(\d+(\.\d+)?\s+)?/i, "").replace(/\s+\d+(\.\d+)?$/, "");
+      return short || name;
+    }
+
+    function engineIcon(mode) {
+      return sfIcon(mode === "claude" ? "asterisk" : "sparkle", 15);
+    }
+
+    function currentEngineMode() {
+      if (state.screen === "home") return state.homeMode;
+      return /claude/i.test(state.engine || "") ? "claude" : "chat";
+    }
+
+    const chipMain = (icon, label) => `${icon}<span class="chip-label">${esc(label)}</span>`;
+
+    // The model's effort is the first thing to go when the toolbar cannot show both names whole.
+    // Runs whenever the chips or the panel's size change (the panel's width is a transition).
+    function fitChips() {
+      const sub = dock.querySelector("[data-slot='model-chip'] .chip-sub");
+      if (!sub) return;
+      sub.hidden = false;
+      const cut = Array.from(dock.querySelectorAll(".tool-chip:not([hidden]) .chip-label")).some((l) => l.scrollWidth > l.clientWidth + 1);
+      if (cut) sub.hidden = true;
+    }
+
+    function renderChips() {
+      const modelChip = dock.querySelector("[data-slot='model-chip']");
+      const locChip = dock.querySelector("[data-slot='location-chip']");
+      if (!modelChip || !locChip) return;
+      const hasModels = state.models && state.models.length > 0;
+      modelChip.hidden = !hasModels;
+      if (hasModels) {
+        const choice = currentChoice();
+        const effort = choice.variant.effort ? effortLabel(choice.variant.effort) : "";
+        modelChip.classList.toggle("on", Boolean(picker && picker.kind === "model"));
+        setHTML(modelChip, chipMain(engineIcon(currentEngineMode()), shortFamily(choice.family.name)) +
+          (effort ? `<span class="chip-sub">${esc(effort)}</span>` : ""));
+      }
+      if (state.screen === "home") {
+        const loc = selectedLocation();
+        locChip.hidden = false;
+        locChip.disabled = false;
+        locChip.classList.toggle("on", Boolean(picker && picker.kind === "location"));
+        setHTML(locChip, chipMain(sfIcon("laptopcomputer", 16), loc.name));
+      } else {
+        locChip.hidden = !state.folderLabel;
+        locChip.disabled = true;
+        locChip.classList.remove("on");
+        if (state.folderLabel) setHTML(locChip, chipMain(sfIcon("folder", 16), state.folderLabel));
+      }
+      fitChips();
+    }
+
+    function pickerRow({ attrs = "", icon = "", title, value = "", checked = false, nav = false }) {
+      return `<button class="picker-row" type="button" ${attrs}>` +
+        (icon ? `<span class="picker-icon">${icon}</span>` : "") +
+        `<span class="picker-title">${esc(title)}</span>` +
+        (value ? `<span class="picker-value">${esc(value)}</span>` : "") +
+        (checked ? `<span class="picker-check">${sfIcon("checkmark", 16)}</span>` : "") +
+        (nav ? `<span class="picker-chev">${sfIcon("chevron.right", 12)}</span>` : "") +
+        `</button>`;
+    }
+
+    function enginesList() {
+      if (state.engines && state.engines.length) return state.engines;
+      return [{ mode: state.homeMode, name: state.homeMode === "claude" ? "Claude Code" : "Antigravity", models: state.models, model: state.model }];
+    }
+
+    function modelLabel(models, id) {
+      for (const f of groupModels(models)) {
+        const v = f.variants.find((x) => x.id === id);
+        if (v) return f.name + (v.effort ? ` ${effortLabel(v.effort)}` : "");
+      }
+      return "";
+    }
+
+    // The page for one engine's models: families with a check, then the effort as a segmented control.
+    function modelPage(models, selected, mode) {
+      const families = groupModels(models);
+      let family = families[0];
+      let variant = null;
+      for (const f of families) {
+        const v = f.variants.find((x) => x.id === selected);
+        if (v) { family = f; variant = v; }
+      }
+      const rows = families.map((f) => pickerRow({
+        attrs: `data-pick-family="${esc(f.name)}" data-engine="${esc(mode)}"`,
+        title: f.name,
+        checked: Boolean(variant) && f === family,
+      })).join("");
+      let effort = "";
+      if (variant && family.variants.length > 1) {
+        effort = `<div class="picker-seg" role="radiogroup" aria-label="Effort">` +
+          family.variants.map((v) => `<button type="button" role="radio" class="${v.id === selected ? "on" : ""}" aria-checked="${v.id === selected}" data-pick-model="${esc(v.id)}" data-engine="${esc(mode)}">${esc(effortLabel(v.effort) || "Default")}</button>`).join("") +
+          `</div>`;
+      }
+      // The effort first: the families end the page, inside the panel's bottom corners.
+      return `${effort}<div class="picker-group">${rows}</div>`;
+    }
+
+    function pickerPage() {
+      if (!picker) return null;
+      if (picker.kind === "model") {
+        if (state.screen !== "home") {
+          return { title: state.engine || "Model", back: false, body: modelPage(state.models, state.model, currentEngineMode()) };
+        }
+        if (picker.page === "root") {
+          const rows = enginesList().map((e) => pickerRow({
+            attrs: `data-picker-page="${esc(e.mode)}"`,
+            icon: engineIcon(e.mode),
+            title: e.name,
+            value: e.mode === state.homeMode ? modelLabel(state.models, state.model) : modelLabel(e.models, e.model),
+            checked: false,
+            nav: true,
+          })).join("");
+          return { title: "Model", back: false, body: `<div class="picker-group">${rows}</div>` };
+        }
+        const e = enginesList().find((x) => x.mode === picker.page) || enginesList()[0];
+        const selected = e.mode === state.homeMode ? state.model : null;
+        return { title: e.name, back: true, body: modelPage(e.models, selected, e.mode) };
+      }
+      const rows = locations().map((f) => pickerRow({
+        attrs: `data-pick-folder="${esc(f.path)}"`,
+        icon: sfIcon(f.home ? "house" : "folder", 16),
+        title: f.name,
+        checked: (state.selectedFolder || "") === f.path,
+      })).join("");
+      return { title: "Location", back: false, body: `<div class="picker-group">${rows}</div>` };
+    }
+
+    // A plain browser has no system menu: the same two levels float above the chip as a glass menu,
+    // closed by a tap outside. In the app every platform opens the system's menu (openNativePicker).
+    function renderPicker() {
+      const pop = dock.querySelector("[data-slot='picker-pop']");
+      if (!pop) return;
+      const page = pickerPage();
+      if (!page) {
+        if (!pop.hidden) { pop.hidden = true; setHTML(pop, ""); }
+        return;
+      }
+      pop.hidden = false;
+      const body = `<div class="picker-body${pickerDir ? (pickerDir > 0 ? " push" : " pop") : ""}">${page.body}</div>`;
+      const nav = page.back
+        ? `<div class="picker-nav"><button class="picker-btn" type="button" data-picker-back="1" aria-label="Back">${sfIcon("chevron.left", 15)}</button>` +
+          `<div class="picker-name">${esc(page.title)}</div><span class="picker-btn-space"></span></div>`
+        : "";
+      const chip = dock.querySelector(`[data-picker='${picker.kind}']`);
+      const row = dock.querySelector(".composer-row");
+      if (chip && row) pop.style.left = `${Math.max(0, chip.getBoundingClientRect().left - row.getBoundingClientRect().left - 6)}px`;
+      setHTML(pop, nav + body);
+      pickerDir = 0;
+    }
+
+    function openPicker(kind) {
+      if (kind === "location" && state.screen !== "home") return;
+      if (nativeMenus) return openNativePicker(kind);
+      if (picker && picker.kind === kind) return closePicker();
+      picker = { kind, page: "root" };
+      if (kind === "model" && state.screen === "home" && enginesList().length === 1) picker.page = enginesList()[0].mode;
+      renderChips();
+      renderPicker();
+    }
+
+    function closePicker() {
+      if (!picker) return;
+      picker = null;
+      renderChips();
+      renderPicker();
+    }
+
+    function pickModelFrom(mode, id) {
+      if (!id) return;
+      if (state.screen === "home" && mode && mode !== state.homeMode) {
+        const e = enginesList().find((x) => x.mode === mode);
+        state.homeMode = mode;
+        if (e) state.models = e.models;
+        post({ action: "setMode", mode });
+        state.model = null;
+      }
+      pickModel(id);
+      renderPicker();
+    }
+
+    // Keeps the effort when switching family: the nearest one, ties going up.
+    function familyVariant(models, name, currentId) {
+      const f = groupModels(models).find((x) => x.name === name);
+      if (!f || !f.variants.length) return null;
+      let cur = null;
+      for (const g of groupModels(models)) {
+        const v = g.variants.find((x) => x.id === currentId);
+        if (v) cur = v.effort;
+      }
+      if (!cur) return (f.variants.find((v) => v.effort === "high") || f.variants[f.variants.length - 1]).id;
+      const rank = EFFORT_RANK[cur] ?? 0;
+      let best = f.variants[0];
+      let bestD = Infinity;
+      for (const v of f.variants) {
+        const d = (EFFORT_RANK[v.effort] ?? 0) - rank;
+        const ad = Math.abs(d) + (d < 0 ? 0.1 : 0);
+        if (ad < bestD) { bestD = ad; best = v; }
+      }
+      return best.id;
+    }
+
+    // A tap on + or a chip opens a menu and must not take focus from the field: losing it would put
+    // the keyboard down and fold the panel under the menu.
+    dock.addEventListener("mousedown", (e) => { if (e.target.closest(".tool-chip, .plus-btn")) e.preventDefault(); });
+
+    // A member to send to is written into the draft as "@name ", not shown as a chip.
+    function applyTarget(t) {
+      const key = t && t.name ? `${t.id || ""}:${t.name}` : "";
+      if (key === lastTargetKey) return;
+      lastTargetKey = key;
+      if (!key || !inputEl) return;
+      const tag = `@${t.name} `;
+      const text = getText().replace(/\u200b/g, "");
+      if (!text.startsWith(tag)) {
+        setText(tag + text.replace(/^@\S+\s/, ""));
+        scheduleDraftSync();
+      }
+    }
+
+    // The member a draft starting with "@name " goes to, and the text without the tag.
+    function leadingMember(text) {
+      const m = /^@(\S+)\s+/.exec(text);
+      if (!m) return null;
+      const member = (state.members || []).find((x) => x.name === m[1] && x.conversation && x.conversation !== state.sessionId);
+      return member ? { member, rest: text.slice(m[0].length) } : null;
     }
 
     function renderMenusAndChrome() {
-      // Model pill: model name, then its effort in grey (same on Chat and Home, iOS and Mac)
-      const modelSlot = dock.querySelector("[data-slot='model']");
-      if (modelSlot) {
-        if (state.models && state.models.length > 0) {
-          modelSlot.hidden = false;
-          const choice = currentChoice();
-          const pill = modelSlot.querySelector(".model-pill");
-          if (pill) {
-            setHTML(pill, `<span class="model-name">${esc(choice.family.name)}</span>` +
-              (choice.variant.effort ? `<span class="model-effort">${esc(effortLabel(choice.variant.effort))}</span>` : "") +
-              sym("keyboard_arrow_down", 15));
-          }
-          const menuEl = modelSlot.querySelector(".pop-menu");
-          if (menuEl) {
-            setHTML(menuEl, modelMenuHTML(choice));
-            placeEffortMenu();
-          }
-        } else {
-          modelSlot.hidden = true;
-        }
-      }
-
-      // Target chip
-      const targetSlot = dock.querySelector("[data-slot='target']");
-      if (targetSlot) {
-        if (state.target && state.target.name) {
-          const dotColor = state.target.color || window.SwarmTheme.metro(state.target.name);
-          targetSlot.hidden = false;
-          setHTML(targetSlot, `<span class="target-chip">` +
-            `<span class="target-dot" style="background:${esc(dotColor)}"></span>` +
-            `<span class="target-name">To ${esc(state.target.name)}</span>` +
-            `<button class="target-clear" type="button" data-clear-target="1" aria-label="Clear target">${sym("close", 14)}</button>` +
-            `</span>`);
-        } else {
-          targetSlot.hidden = true;
-          setHTML(targetSlot, "");
-        }
-      }
-
-      // Home controls
-      const homeSlot = dock.querySelector("[data-slot='home-controls']");
-      if (homeSlot) {
-        if (state.screen === "home") {
-          homeSlot.hidden = false;
-          const folders = (state.folders || []).map((f) =>
-            typeof f === "string" ? { path: f, name: folderBasename(f) } : { path: f.path || "", name: f.name || folderBasename(f.path) }
-          );
-          const curFolderName = state.selectedFolder ? folderBasename(state.selectedFolder) : "Home";
-          homeSlot.innerHTML = `
-            <div class="mode-switch glass" role="tablist" aria-label="Conversation mode">
-              <button class="mode-btn${state.homeMode === "chat" ? " active" : ""}" type="button" data-home-mode="chat" aria-selected="${state.homeMode === "chat"}">Chat</button>
-              <button class="mode-btn${state.homeMode === "swarm" ? " active" : ""}" type="button" data-home-mode="swarm" aria-selected="${state.homeMode === "swarm"}">Swarm</button>
-            </div>
-            <div class="menu-anchor">
-              <button class="folder-pill glass" type="button" data-menu-toggle="folder">
-                ${sym("folder", 17)}<span>${esc(curFolderName)}</span>
-              </button>
-              <div class="pop-menu" data-menu="folder" ${openMenu === "folder" ? "" : "hidden"}>
-                <button class="pop-item${!state.selectedFolder ? " selected" : ""}" type="button" data-pick-folder="">
-                  <span class="pop-item-label">Home</span><span class="pop-check">${sym("check", 16)}</span>
-                </button>
-                ${folders.map((f) => `
-                  <button class="pop-item${state.selectedFolder === f.path ? " selected" : ""}" type="button" data-pick-folder="${esc(f.path)}">
-                    <span class="pop-item-label">${esc(f.name)}</span><span class="pop-check">${sym("check", 16)}</span>
-                  </button>`).join("")}
-              </div>
-            </div>`;
-        } else {
-          homeSlot.hidden = true;
-          homeSlot.innerHTML = "";
-        }
-      }
+      renderChips();
+      applyTarget(state.target);
+      renderPicker();
 
       if (inputEl) {
-        const ph = state.target && state.target.name
-          ? `Message ${state.target.name}`
-          : (state.screen === "home" ? (state.homeMode === "swarm" ? "Ask the swarm" : "Ask anything") : (state.placeholder || "Reply"));
-        if (inputEl.getAttribute("data-placeholder") !== ph) inputEl.setAttribute("data-placeholder", ph);
+        const ph = state.screen === "home" ? "Ask anything" : (state.placeholder || "Reply");
+        if (inputEl.getAttribute("data-placeholder") !== ph) {
+          inputEl.setAttribute("data-placeholder", ph);
+          // WebKit can keep drawing the old attr() text in ::before after the attribute changes
+          // (a worker's "Message <name>" stayed after switching chats): flipping a class that a
+          // rule names makes it restyle the pseudo-element.
+          inputEl.classList.toggle("ph-flip");
+        }
       }
 
       syncActionButton();
       renderError();
     }
 
+    // ---- / and @ menus ----
+
+    function caretContext() {
+      // The text node holding the caret and the caret's offset in it, plus all text before the caret.
+      const sel = window.getSelection();
+      if (!inputEl || !sel || !sel.rangeCount || !sel.isCollapsed) return null;
+      const node = sel.anchorNode;
+      if (!node || node.nodeType !== 3 || !inputEl.contains(node)) return null;
+      const range = document.createRange();
+      range.selectNodeContents(inputEl);
+      range.setEnd(node, sel.anchorOffset);
+      return { node, offset: sel.anchorOffset, before: range.toString() };
+    }
+
+    function findToken() {
+      const ctx = caretContext();
+      if (!ctx) return null;
+      const local = ctx.node.data.slice(0, ctx.offset);
+      // A slash command only as the message's first word, as in agy (after an "@member " tag).
+      const slash = /^(?:@\S+\s+)?\/([^\s/]*)$/.exec(ctx.before);
+      if (slash) {
+        return { kind: "slash", node: ctx.node, start: ctx.offset - slash[1].length - 1, end: ctx.offset, query: slash[1] };
+      }
+      const at = /(^|\s)@([^\s@]*)$/.exec(local);
+      if (at) {
+        return { kind: "mention", node: ctx.node, start: ctx.offset - at[2].length - 1, end: ctx.offset, query: at[2] };
+      }
+      return null;
+    }
+
+    function completeScope() {
+      if (state.screen === "chat" && state.sessionId) return `session=${encodeURIComponent(state.sessionId)}`;
+      return state.selectedFolder ? `folder=${encodeURIComponent(state.selectedFolder)}` : "";
+    }
+
+    function updateComplete() {
+      if (!inputEl || state.readOnly || state.screen === "none") return closeComplete();
+      const tok = findToken();
+      if (!tok) {
+        completeDismissed = null;
+        return closeComplete();
+      }
+      const id = `${tok.kind}:${tok.start}`;
+      if (completeDismissed && completeDismissed.id === id && completeDismissed.node === tok.node) return closeComplete();
+      completeDismissed = null;
+      const prevIndex = complete && complete.kind === tok.kind && complete.query === tok.query ? complete.index : 0;
+      complete = Object.assign({}, complete && complete.kind === tok.kind ? { items: complete.items } : { items: [] }, tok, { index: prevIndex });
+      const seq = ++completeSeq;
+      if (completeTimer) clearTimeout(completeTimer);
+      if (tok.kind === "slash") {
+        loadCommands().then((list) => {
+          if (seq !== completeSeq || !complete) return;
+          complete.items = rankCommands(list, tok.query);
+          complete.index = Math.min(complete.index, Math.max(0, complete.items.length - 1));
+          renderComplete();
+        });
+        return;
+      }
+      // Members of this swarm first, then files.
+      const q = tok.query.toLowerCase();
+      const members = state.screen === "chat" ? (state.members || [])
+        .filter((m) => m.conversation && m.conversation !== state.sessionId && m.name.toLowerCase().startsWith(q))
+        .map((m) => ({ kind: "member", name: m.name, shape: m.shape, face: m.face, color: m.color })) : [];
+      complete.items = members.concat((complete.items || []).filter((it) => it.kind !== "member"));
+      renderComplete();
+      completeTimer = setTimeout(() => {
+        const scope = completeScope();
+        fetchJSON(`/v1/complete/mentions?${scope}${scope ? "&" : ""}q=${encodeURIComponent(tok.query)}`)
+          .then((res) => {
+            if (seq !== completeSeq || !complete) return;
+            complete.items = members.concat(((res && res.items) || []).map((it) => Object.assign({ kind: "file" }, it)));
+            complete.index = Math.min(complete.index, Math.max(0, complete.items.length - 1));
+            renderComplete();
+          })
+          .catch(() => {});
+      }, tok.query ? 90 : 0);
+    }
+
+    function loadCommands() {
+      const key = completeScope();
+      if (commandCache.key === key && performance.now() - commandCache.at < 60000) {
+        return Promise.resolve(commandCache.list);
+      }
+      return fetchJSON(`/v1/complete/commands${key ? "?" + key : ""}`)
+        .then((res) => {
+          const list = (res && res.commands) || [];
+          commandCache = { key, at: performance.now(), list };
+          return list;
+        })
+        .catch(() => commandCache.list || []);
+    }
+
+    function rankCommands(list, query) {
+      const q = (query || "").toLowerCase();
+      if (!q) return list.map((c) => Object.assign({ kind: "command" }, c));
+      const scored = [];
+      for (const c of list) {
+        const n = c.name.toLowerCase();
+        let score = null;
+        if (n === q) score = 0;
+        else if (n.startsWith(q)) score = 1;
+        else if (n.split(/[-_:]/).some((w) => w.startsWith(q))) score = 2;
+        else if (q.length >= 2 && n.includes(q)) score = 3;
+        else if (q.length >= 3 && (c.description || "").toLowerCase().includes(q)) score = 4;
+        if (score !== null) scored.push([score, c]);
+      }
+      scored.sort((a, b) => a[0] - b[0]);
+      return scored.map(([, c]) => Object.assign({ kind: "command" }, c));
+    }
+
+    function completeIcon(it) {
+      if (it.kind === "command") return "bolt";
+      if (it.kind === "folder") return "folder";
+      if (it.kind === "member") return "smart_toy";
+      return "draft";
+    }
+
+    function renderComplete() {
+      const menu = dock.querySelector("[data-slot='complete']");
+      if (!menu) return;
+      const items = complete ? complete.items : [];
+      if (!complete || !items.length) {
+        if (!menu.hidden) {
+          menu.hidden = true;
+          setHTML(menu, "");
+        }
+        return;
+      }
+      const html = items.map((it, i) => {
+        let title;
+        let detail;
+        if (it.kind === "command") {
+          title = `/${it.name}`;
+          detail = it.description || "";
+        } else if (it.kind === "member") {
+          title = `@${it.name}`;
+          detail = "";
+        } else {
+          const parts = String(it.path || "").split("/");
+          title = parts.pop() + (it.kind === "folder" ? "/" : "");
+          detail = parts.join("/");
+        }
+        return `<div class="complete-item${i === complete.index ? " active" : ""}" role="option" data-complete-idx="${i}"` +
+          ` aria-selected="${i === complete.index ? "true" : "false"}">` +
+          `<span class="complete-icon">${it.kind === "member" && window.Bloub ? window.Bloub.svg({ shape: it.shape, face: it.face, color: it.color }, 20) : sym(completeIcon(it), 17)}</span>` +
+          `<span class="complete-title">${esc(title)}</span>` +
+          (detail ? `<span class="complete-detail">${esc(detail)}</span>` : "") +
+          `</div>`;
+      }).join("");
+      menu.hidden = false;
+      setHTML(menu, html);
+      const active = menu.querySelector(".complete-item.active");
+      if (active && typeof active.scrollIntoView === "function") active.scrollIntoView({ block: "nearest" });
+    }
+
+    function closeComplete() {
+      if (completeTimer) {
+        clearTimeout(completeTimer);
+        completeTimer = null;
+      }
+      completeSeq += 1;
+      if (!complete) return;
+      complete = null;
+      renderComplete();
+    }
+
+    function dismissComplete() {
+      if (complete) completeDismissed = { id: `${complete.kind}:${complete.start}`, node: complete.node };
+      closeComplete();
+    }
+
+    function completeKey(e) {
+      const items = complete.items || [];
+      const ctrl = e.ctrlKey && !e.metaKey && !e.altKey;
+      const k = String(e.key || "");
+      if (k === "Escape") {
+        dismissComplete();
+        return true;
+      }
+      if (!items.length) return false;
+      if (k === "ArrowDown" || (ctrl && k.toLowerCase() === "n")) {
+        complete.index = (complete.index + 1) % items.length;
+        renderComplete();
+        return true;
+      }
+      if (k === "ArrowUp" || (ctrl && k.toLowerCase() === "p")) {
+        complete.index = (complete.index - 1 + items.length) % items.length;
+        renderComplete();
+        return true;
+      }
+      if ((k === "Enter" && !e.shiftKey && !e.altKey && !e.metaKey) || (k === "Tab" && !e.shiftKey)) {
+        pickComplete(complete.index);
+        return true;
+      }
+      return false;
+    }
+
+    function pickComplete(index) {
+      if (!complete || !inputEl) return;
+      const it = complete.items[index];
+      const tok = complete;
+      if (!it || !tok.node || !inputEl.contains(tok.node)) return closeComplete();
+      let insert;
+      if (it.kind === "command") insert = `/${it.name} `;
+      else if (it.kind === "member") insert = `@${it.name} `;
+      else {
+        const label = `@${it.path}${it.kind === "folder" ? "/" : ""}`;
+        mentions = mentions.filter((m) => m.label !== label).concat([{ label, abs: it.abs }]);
+        insert = `${label} `;
+      }
+      const node = tok.node;
+      const end = Math.min(node.data.length, Math.max(tok.end, tok.start));
+      node.data = node.data.slice(0, tok.start) + insert + node.data.slice(end);
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.setStart(node, tok.start + insert.length);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      completeDismissed = null;
+      closeComplete();
+      inputEl.focus();
+      syncActionButton();
+      scheduleDraftSync();
+      syncHeight(true);
+    }
+
+    function expandMentions(text) {
+      // "@src/a.py" picked from the menu goes to agy as its own mention syntax, @[/abs/src/a.py].
+      if (!text || !mentions.length) return text;
+      const sorted = mentions.slice().sort((a, b) => b.label.length - a.label.length);
+      let out = "";
+      let i = 0;
+      while (i < text.length) {
+        let hit = null;
+        if (text[i] === "@" && (i === 0 || /\s/.test(text[i - 1]))) {
+          hit = sorted.find((m) => text.startsWith(m.label, i) && (i + m.label.length === text.length || /\s/.test(text[i + m.label.length])));
+        }
+        if (hit) {
+          out += `@[${hit.abs}]`;
+          i += hit.label.length;
+        } else {
+          out += text[i];
+          i += 1;
+        }
+      }
+      return out;
+    }
+
     function ensureScaffold() {
       if (state.screen === "none") {
         dock.hidden = true;
+        observeComposerBody();
+        syncMask();
         return;
       }
       dock.hidden = false;
 
       if (state.readOnly) {
         inputEl = null;
-        dock.innerHTML = `<div class="composer-inner"><div class="readonly-pill glass">Read only: from the Antigravity app</div></div>`;
+        slot.innerHTML = `<div class="composer-inner"><div class="readonly-pill glass">${esc(state.readOnlyText || "Read only: from the Antigravity app")}</div></div>`;
+        observeComposerBody();
+        syncMask();
         return;
       }
 
-      if (inputEl && dock.contains(inputEl)) {
+      if (inputEl && slot.contains(inputEl)) {
         renderMenusAndChrome();
+        observeComposerBody();
+        syncMask();
         return;
       }
 
-      dock.innerHTML = `
+      slot.innerHTML = `
         <div class="composer-inner">
-          <div class="home-controls" data-slot="home-controls" hidden></div>
           <div class="composer-error" hidden></div>
-          <div class="composer-box glass">
-            <div class="composer-quote" hidden></div>
-            <div class="att-strip" hidden></div>
-            <div class="composer-input" contenteditable="plaintext-only" role="textbox" aria-multiline="true" spellcheck="false" autocorrect="off" data-placeholder="Reply"></div>
-            <div class="composer-bar">
-              <div class="menu-anchor">
-                <button class="icon-btn" type="button" data-menu-toggle="plus" aria-label="Add photos or files">${sym("add", 22)}</button>
+          <div class="composer-row">
+            <div class="composer-box glass">
+              <div class="att-strip" hidden></div>
+              <div class="menu-anchor plus-anchor">
+                <button class="plus-btn" type="button" data-menu-toggle="plus" aria-label="Add photos or files">${sfIcon("plus", 20)}</button>
                 <div class="pop-menu" data-menu="plus" hidden>
-                  <button class="pop-item" type="button" data-pick="photos">${sym("image", 18)}<span class="pop-item-label">Photos</span></button>
-                  <button class="pop-item" type="button" data-pick="files">${sym("attach_file", 18)}<span class="pop-item-label">Files</span></button>
+                  <button class="pop-item" type="button" data-pick="photos" data-sf="photo">${sym("image", 18)}<span class="pop-item-label">Photos</span></button>
+                  <button class="pop-item" type="button" data-pick="files" data-sf="paperclip">${sym("attach_file", 18)}<span class="pop-item-label">Files</span></button>
                 </div>
               </div>
-              <div class="menu-anchor" data-slot="model" hidden>
-                <button class="model-pill" type="button" data-menu-toggle="model" aria-label="Model and effort"></button>
-                <div class="pop-menu model-menu" data-menu="model" hidden></div>
+              <div class="composer-bar">
+                <div class="composer-input" contenteditable="plaintext-only" role="textbox" aria-multiline="true" spellcheck="false" autocorrect="off" data-placeholder="Reply"></div>
+                <button class="send-btn" type="button" data-kind="send" aria-label="Send" disabled>${sfIcon("paperplane.fill", 22)}</button>
               </div>
-              <div data-slot="target" hidden></div>
-              <div class="spacer"></div>
-              <button class="send-btn" type="button" data-kind="send" aria-label="Send" disabled>${sym("arrow_upward", 20)}</button>
+              <button class="tool-chip" type="button" data-picker="model" data-slot="model-chip" hidden></button>
+              <button class="tool-chip" type="button" data-picker="location" data-slot="location-chip" hidden></button>
             </div>
+            <div class="complete-menu" data-slot="complete" role="listbox" hidden></div>
+            <div class="picker-pop glass" data-slot="picker-pop" hidden></div>
           </div>
         </div>`;
 
-      inputEl = dock.querySelector(".composer-input");
+      inputEl = slot.querySelector(".composer-input");
       bindInputEvents();
-      renderQuote();
       renderAttachments();
       renderMenusAndChrome();
+      observeComposerBody();
+      syncMask();
     }
 
     function bindInputEvents() {
@@ -795,15 +1367,48 @@
 
       inputEl.addEventListener("input", () => {
         if (!composing && inputEl.innerHTML === "<br>") inputEl.innerHTML = "";
+        if (errorText) showError(null);
         syncActionButton();
         scheduleDraftSync();
+        if (!composing) updateComplete();
+        });
+      inputEl.addEventListener("compositionend", () => setTimeout(updateComplete, 0));
+      inputEl.addEventListener("keyup", (e) => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") updateComplete();
       });
+      inputEl.addEventListener("click", () => updateComplete());
+      inputEl.addEventListener("blur", () => setTimeout(() => {
+        if (!inputEl || document.activeElement !== inputEl) closeComplete();
+      }, 120));
+      inputEl.addEventListener("focus", () => {
+        clearTimeout(blurTimer);
+        inputFocused = true;
+        });
+      // The panel stays open through a tap on its own buttons (focus comes back or a picker opens).
+      inputEl.addEventListener("blur", () => {
+        clearTimeout(blurTimer);
+        blurTimer = setTimeout(() => {
+          inputFocused = Boolean(inputEl) && document.activeElement === inputEl;
+            }, 220);
+      });
+
+      inputEl.addEventListener("mousedown", () => { lastWasKill = false; });
+      inputEl.addEventListener("pointerdown", () => { lastWasKill = false; });
 
       inputEl.addEventListener("keydown", (e) => {
         // Strict Chinese / Japanese / Korean IME composition guard
-        // WebKit can deliver the Return that commits a candidate after compositionend.
-        if (e.isComposing || composing || e.keyCode === 229) return;
-        if (e.key === "Enter" && performance.now() - compositionEndedAt < 80) return;
+        // WebKit can deliver the Return or Escape that commits/cancels a candidate after compositionend.
+        if (e.isComposing || composing || e.keyCode === 229 || e.which === 229) return;
+        if ((e.key === "Enter" || e.key === "Escape") && performance.now() - compositionEndedAt < 80) return;
+        const modOnly = e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta";
+        const keyChar = (e.code && /^Key[A-Z]$/.test(e.code)) ? e.code.slice(3).toLowerCase() : String(e.key || "").toLowerCase();
+        const isCtrlK = e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && keyChar === "k";
+        if (!modOnly && !isCtrlK) lastWasKill = false;
+
+        if (complete && completeKey(e)) {
+          e.preventDefault();
+          return;
+        }
 
         if (emacsBinding(e)) {
           e.preventDefault();
@@ -820,8 +1425,8 @@
             submit("queue");
             return;
           }
-          // Plain Enter: steer on Mac / desktop; newline on iOS soft keyboard
-          if (getPlatform() === "mac") {
+          // Plain Enter: steer on Mac or when a hardware keyboard is attached; newline on touch soft keyboard
+          if (!e.ctrlKey && hasHardwareKeyboard()) {
             e.preventDefault();
             submit("steer");
             return;
@@ -838,39 +1443,10 @@
           }
           return;
         }
-
-        if (e.key === "Escape") {
-          if (effortOpen) {
-            e.preventDefault();
-            setEffortOpen(false);
-            return;
-          }
-          if (openMenu) {
-            e.preventDefault();
-            setOpenMenu(null);
-            return;
-          }
-          if (state.target) {
-            e.preventDefault();
-            state.target = null;
-            renderMenusAndChrome();
-            post({ action: "clearTarget" });
-            return;
-          }
-          if (quote) {
-            e.preventDefault();
-            quote = null;
-            renderQuote();
-            return;
-          }
-          if (state.screen === "chat" && state.working) {
-            e.preventDefault();
-            post({ action: "stop", sessionId: state.sessionId });
-          }
-        }
       });
 
       inputEl.addEventListener("paste", (e) => {
+        lastWasKill = false;
         const dt = e.clipboardData;
         if (!dt) return;
         const files = [];
@@ -891,20 +1467,40 @@
       });
     }
 
-    // With a pointer, the effort submenu follows hover like a Mac menu.
-    dock.addEventListener("mouseover", (e) => {
-      if (openMenu !== "model" || !wideMenus() || !window.matchMedia("(hover: hover)").matches) return;
-      const want = e.target.closest("[data-effort-toggle]") ? true
-        : e.target.closest(".model-list") ? false : effortOpen;
-      if (want !== effortOpen) setEffortOpen(want);
+    // A pick from the / or @ menu keeps the keyboard up and the caret where it was.
+    const completeDown = (e) => {
+      const row = e.target.closest && e.target.closest("[data-complete-idx]");
+      if (!row) return;
+      e.preventDefault();
+      if (e.type === "pointerdown" && complete) {
+        complete.index = Number(row.dataset.completeIdx) || 0;
+        renderComplete();
+      }
+    };
+    dock.addEventListener("mousedown", completeDown);
+    dock.addEventListener("pointerdown", completeDown);
+    dock.addEventListener("mousemove", (e) => {
+      const row = e.target.closest && e.target.closest("[data-complete-idx]");
+      if (!row || !complete) return;
+      const i = Number(row.dataset.completeIdx) || 0;
+      if (i !== complete.index) {
+        complete.index = i;
+        dock.querySelectorAll(".complete-item").forEach((el, j) => el.classList.toggle("active", j === i));
+      }
     });
 
     // Delegated clicks inside composer dock
     dock.addEventListener("click", (e) => {
+      const completeRow = e.target.closest("[data-complete-idx]");
+      if (completeRow) {
+        pickComplete(Number(completeRow.dataset.completeIdx) || 0);
+        return;
+      }
       const toggle = e.target.closest("[data-menu-toggle]");
       if (toggle) {
         e.stopPropagation();
-        setOpenMenu(toggle.dataset.menuToggle);
+        if (nativeMenus) openNativeMenu(toggle.dataset.menuToggle);
+        else setOpenMenu(toggle.dataset.menuToggle);
         return;
       }
 
@@ -915,58 +1511,42 @@
         return;
       }
 
-      const familyBtn = e.target.closest("[data-pick-family]");
-      if (familyBtn) {
-        const choice = currentChoice();
-        const family = choice.families[Number(familyBtn.dataset.pickFamily)];
-        if (family) pickModel(closestVariant(family, choice.variant.effort).id);
+      const chip = e.target.closest("[data-picker]");
+      if (chip) {
+        if (!chip.disabled) openPicker(chip.dataset.picker);
         return;
       }
-
-      const effortToggle = e.target.closest("[data-effort-toggle]");
-      if (effortToggle) {
-        e.stopPropagation();
-        // With a pointer, hover has already opened it; a click must not close it again.
-        setEffortOpen(window.matchMedia("(hover: hover)").matches || !effortOpen);
+      if (e.target.closest("[data-picker-back]")) {
+        if (picker) { picker.page = "root"; pickerDir = -1; renderPicker(); }
         return;
       }
-
-      const effortBtn = e.target.closest("[data-pick-effort]");
-      if (effortBtn) {
-        pickModel(effortBtn.dataset.pickEffort);
+      const pageBtn = e.target.closest("[data-picker-page]");
+      if (pageBtn && picker) {
+        picker.page = pageBtn.dataset.pickerPage;
+        pickerDir = 1;
+        renderPicker();
         return;
       }
-
-      const modeBtn = e.target.closest("[data-home-mode]");
-      if (modeBtn) {
-        state.homeMode = modeBtn.dataset.homeMode;
-        renderMenusAndChrome();
-        post({ action: "setMode", mode: state.homeMode });
+      const famBtn = e.target.closest("[data-pick-family]");
+      if (famBtn) {
+        const mode = famBtn.dataset.engine;
+        const e2 = state.screen === "home" ? enginesList().find((x) => x.mode === mode) : null;
+        const models = e2 ? e2.models : state.models;
+        const current = state.screen !== "home" || mode === state.homeMode ? state.model : (e2 && e2.model);
+        pickModelFrom(mode, familyVariant(models, famBtn.dataset.pickFamily, current));
+        return;
+      }
+      const effBtn = e.target.closest("[data-pick-model]");
+      if (effBtn) {
+        pickModelFrom(effBtn.dataset.engine, effBtn.dataset.pickModel);
         return;
       }
 
       const folderBtn = e.target.closest("[data-pick-folder]");
       if (folderBtn) {
         state.selectedFolder = folderBtn.dataset.pickFolder || null;
-        setOpenMenu(null);
-        renderMenusAndChrome();
         post({ action: "setFolder", folder: state.selectedFolder || "" });
-        return;
-      }
-
-      const clearQuoteBtn = e.target.closest("[data-clear-quote]");
-      if (clearQuoteBtn) {
-        quote = null;
-        renderQuote();
-        focus();
-        return;
-      }
-
-      const clearTarget = e.target.closest("[data-clear-target]");
-      if (clearTarget) {
-        state.target = null;
-        renderMenusAndChrome();
-        post({ action: "clearTarget" });
+        closePicker();
         return;
       }
 
@@ -996,7 +1576,7 @@
       const sendBtn = e.target.closest(".send-btn");
       if (sendBtn && !sendBtn.disabled) {
         if (sendBtn.dataset.kind === "stop") {
-          post({ action: "stop", sessionId: state.sessionId });
+          stop();
         } else {
           submit("steer");
         }
@@ -1007,6 +1587,9 @@
     document.addEventListener("click", (e) => {
       if (openMenu && !e.target.closest(".menu-anchor")) setOpenMenu(null);
     });
+    document.addEventListener("pointerdown", (e) => {
+      if (picker && !dock.contains(e.target)) closePicker();
+    }, true);
 
     // Global paste when window is focused but cursor is not inside input
     document.addEventListener("paste", (e) => {
@@ -1033,6 +1616,10 @@
     function hasFiles(e) {
       return e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files");
     }
+    function resetDrag() {
+      dragDepth = 0;
+      dropRing.hidden = true;
+    }
     window.addEventListener("dragenter", (e) => {
       if (state.screen === "none" || state.readOnly || !hasFiles(e)) return;
       e.preventDefault();
@@ -1044,14 +1631,19 @@
       e.preventDefault();
       e.dataTransfer.dropEffect = "copy";
     });
-    window.addEventListener("dragleave", () => {
+    window.addEventListener("dragleave", (e) => {
+      if (e.relatedTarget == null) {
+        resetDrag();
+        return;
+      }
       if (dragDepth <= 0) return;
       dragDepth -= 1;
       if (dragDepth === 0) dropRing.hidden = true;
     });
+    window.addEventListener("dragend", resetDrag);
+    window.addEventListener("blur", resetDrag);
     window.addEventListener("drop", (e) => {
-      dragDepth = 0;
-      dropRing.hidden = true;
+      resetDrag();
       if (state.screen === "none" || state.readOnly) return;
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
         e.preventDefault();
@@ -1059,14 +1651,102 @@
       }
     });
 
-    // Dynamically track floating dock height so transcript bottom padding stays exact
-    if (typeof ResizeObserver !== "undefined") {
-      const ro = new ResizeObserver(() => {
-        const h = dock.hidden ? 0 : Math.ceil(dock.getBoundingClientRect().height);
+    // Dynamically track floating dock height and composer-midline bottom mask
+    let lastDockHeight = -1;
+    let lastMaskHeight = -1;
+    let lastMaskFade = -1;
+    let observedBodyEl = null;
+
+    function getComposerBody() {
+      return slot.querySelector(".composer-box, .readonly-pill");
+    }
+
+    function syncMask() {
+      if (!mask) return;
+      const bodyEl = getComposerBody();
+      if (dock.hidden || !bodyEl) {
+        mask.hidden = true;
+        if (lastMaskHeight !== 0) {
+          lastMaskHeight = 0;
+          document.documentElement.style.setProperty("--composer-mask-height", "0px");
+        }
+        if (lastMaskFade !== 0) {
+          lastMaskFade = 0;
+          document.documentElement.style.setProperty("--composer-mask-fade", "0px");
+        }
+        return;
+      }
+      const dockRect = dock.getBoundingClientRect();
+      const bodyRect = bodyEl.getBoundingClientRect();
+      if (bodyRect.height <= 0 || dockRect.height <= 0) {
+        mask.hidden = true;
+        return;
+      }
+      const half = bodyRect.height / 2;
+      const midY = bodyRect.top + half;
+      const maskHeight = Math.max(0, Number((dockRect.bottom - midY).toFixed(2)));
+      const fadeHeight = Math.max(0, Math.min(maskHeight, Number(half.toFixed(2))));
+      mask.hidden = maskHeight <= 0;
+      if (maskHeight !== lastMaskHeight) {
+        lastMaskHeight = maskHeight;
+        document.documentElement.style.setProperty("--composer-mask-height", `${maskHeight}px`);
+      }
+      if (fadeHeight !== lastMaskFade) {
+        lastMaskFade = fadeHeight;
+        document.documentElement.style.setProperty("--composer-mask-fade", `${fadeHeight}px`);
+      }
+    }
+
+    function syncHeight(notify) {
+      const h = dock.hidden ? 0 : Math.ceil(dock.getBoundingClientRect().height);
+      if (h !== lastDockHeight) {
+        lastDockHeight = h;
         document.documentElement.style.setProperty("--dock-height", `${h}px`);
-        if (onHeightChange) onHeightChange(h);
+        if (notify && onHeightChange) onHeightChange(h);
+      }
+      syncMask();
+      return h;
+    }
+
+    let ro = null;
+    function observeComposerBody() {
+      if (!ro) return;
+      const next = getComposerBody();
+      if (next === observedBodyEl) return;
+      if (observedBodyEl) ro.unobserve(observedBodyEl);
+      observedBodyEl = next;
+      if (observedBodyEl) ro.observe(observedBodyEl, { box: "border-box" });
+    }
+
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        fitChips();
+        syncHeight(true);
       });
-      ro.observe(dock);
+      // Border box: the safe area and keyboard inset are the dock's padding, and a padding change alone
+      // must update the height too (with the content box the variable kept the old height, so the last
+      // line ran under the composer and the jump-to-bottom button sat on it).
+      ro.observe(dock, { box: "border-box" });
+    }
+
+    function handleEscape() {
+      if (complete) {
+        dismissComplete();
+        return true;
+      }
+      if (openMenu) {
+        setOpenMenu(null);
+        return true;
+      }
+      if (picker) {
+        closePicker();
+        return true;
+      }
+      if (!state.readOnly && state.screen === "chat" && state.working) {
+        stop();
+        return true;
+      }
+      return false;
     }
 
     return {
@@ -1075,18 +1755,24 @@
         if (sessionChanged && draftTimer) {
           clearTimeout(draftTimer);
           draftTimer = null;
-          if (state.screen === "chat" && state.sessionId) {
-            post({ action: "draftChanged", sessionId: state.sessionId, text: getText() });
+          if ((state.screen === "chat" && state.sessionId) || state.screen === "home") {
+            post({ action: "draftChanged", sessionId: state.screen === "home" ? "" : state.sessionId, text: getText() });
           }
         }
         state = Object.assign({}, state, next);
+        if (sessionChanged || state.readOnly) {
+          resetDrag();
+        }
         ensureScaffold();
         if (sessionChanged) {
           attachments = [];
-          quote = null;
           errorText = null;
           openMenu = null;
-          renderQuote();
+          picker = null;
+          lastTargetKey = "";
+          lastWasKill = false;
+          mentions = [];
+          closeComplete();
           renderAttachments();
           renderError();
           if (!(optsCfg && typeof optsCfg.draft === "string")) {
@@ -1096,36 +1782,46 @@
         if (optsCfg && typeof optsCfg.draft === "string") {
           setText(optsCfg.draft);
         }
+        if (inputEl) applyTarget(state.target);
+        syncHeight(false);
       },
-      setQuote(rawText) {
+      // Adds the quote at the end of the draft and leaves the caret on a new line under it.
+      insertQuote(rawText) {
         if (state.screen !== "chat" || state.readOnly) return;
-        const clean = normalizeQuoteText(rawText);
-        if (!clean) return;
-        quote = clean;
-        renderQuote();
-        syncActionButton();
+        const quoted = quoteLines(rawText);
+        if (!quoted) return;
+        const draft = getText().replace(/\s+$/, "");
+        setText(`${draft ? draft + "\n\n" : ""}${quoted}\n\u200b`);
+        focus();
+        syncHeight(false);
+        scheduleDraftSync();
       },
-      clearQuote() {
-        quote = null;
-        renderQuote();
-      },
-      getQuote: () => quote,
       appendAttachments: appendNativeAttachments,
       addFiles,
       focus,
       submit,
       clearDraft,
-      /** "model" opens the model menu, "effort" also its effort submenu (self-check launch argument -menu). */
-      openMenu(name) {
-        if (openMenu !== "model") setOpenMenu("model");
-        if (name === "effort" && wideMenus()) setEffortOpen(true);
+      handleEscape,
+      isComposingRecently: () => composing || (performance.now() - compositionEndedAt < 80),
+      isInputFocused: () => Boolean(inputEl && document.activeElement === inputEl),
+      repositionMenus,
+      /** Opens + (native menu) or the model and location pickers (self-check launch argument -menu). */
+      openMenu: (which) => (which === "plus" ? openNativeMenu(which) : openPicker(which === "folder" ? "location" : "model")),
+      pickMenu,
+      pickModel,
+      setStopping(on) {
+        if (Boolean(state.stopping) === Boolean(on)) return;
+        state.stopping = Boolean(on);
+        syncActionButton();
       },
       setTarget(target) {
         state.target = target || null;
+        lastTargetKey = "";
         renderMenusAndChrome();
       },
       getAttachments: () => attachments.slice(),
       getText,
+      syncHeight: () => syncHeight(false),
     };
   }
 

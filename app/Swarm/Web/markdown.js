@@ -1,5 +1,5 @@
-// Self-contained GFM Markdown renderer & syntax highlighter for Swarm.
-// Zero external dependencies, offline-ready, strict HTML escaping.
+// Self-contained GFM Markdown renderer & syntax highlighter for Swarm, with TeX math through the
+// KaTeX bundled in katex/ (offline, no CDN). Strict HTML escaping.
 "use strict";
 
 (function () {
@@ -13,12 +13,204 @@
     })[ch]);
   }
 
-  function safeUrl(raw) {
+  function unescapeHtml(value) {
+    return String(value ?? "").replace(/&(amp|lt|gt|quot|#39);/g, (_, name) => ({
+      amp: "&",
+      lt: "<",
+      gt: ">",
+      quot: '"',
+      "#39": "'",
+    })[name]);
+  }
+
+  function parseBrainPath(raw) {
+    let s = String(raw ?? "").trim();
+    if (!s) return null;
+    let fragment = "";
+    const hashIdx = s.indexOf("#");
+    if (hashIdx >= 0) {
+      fragment = s.slice(hashIdx + 1);
+      s = s.slice(0, hashIdx);
+    }
+    let query = "";
+    const qIdx = s.indexOf("?");
+    if (qIdx >= 0) {
+      query = s.slice(qIdx + 1);
+      s = s.slice(0, qIdx);
+    }
+    if (/^swarm:\/\/api\/v1\/sessions\//i.test(s)) {
+      const m = s.match(/^swarm:\/\/api\/v1\/sessions\/([^/]+)\/brain\/(.+)$/i);
+      if (!m) return null;
+      return validateBrainParts(m[1], m[2], fragment, query);
+    }
+    if (/^file:\/\//i.test(s)) {
+      s = s.replace(/^file:\/\//i, "");
+    }
+    const m = s.match(/(?:^|\/)brain\/([^/]+)\/(.+)$/);
+    if (!m) return null;
+    return validateBrainParts(m[1], m[2], fragment, query);
+  }
+
+  function validateBrainParts(rawConv, rawRel, fragment, query) {
+    let convId = rawConv;
+    let relPath = rawRel;
+    try { convId = decodeURIComponent(rawConv); } catch (_) {}
+    try { relPath = decodeURIComponent(rawRel); } catch (_) {}
+    if (!convId || !/^[A-Za-z0-9._-]+$/.test(convId)) return null;
+    const segs = relPath.split("/");
+    if (!segs.length || segs.some((seg) => !seg || seg === "." || seg === "..")) return null;
+    if (segs[0] === ".system_generated") return null;
+    return { convId, relPath: segs.join("/"), fragment, query };
+  }
+
+  function brainMediaUrl(convId, relPath) {
+    const encodedRel = relPath.split("/").map(encodeURIComponent).join("/");
+    return `swarm://api/v1/sessions/${encodeURIComponent(convId)}/brain/${encodedRel}`;
+  }
+
+  function parseFileLink(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!/^file:\/\//i.test(trimmed)) return null;
+    let rest = trimmed.slice(7);
+    let lineStart = null;
+    let lineEnd = null;
+    const hashIdx = rest.indexOf("#");
+    if (hashIdx >= 0) {
+      const frag = rest.slice(hashIdx + 1);
+      rest = rest.slice(0, hashIdx);
+      const lm = frag.match(/^L(\d+)(?:-L?(\d+))?$/i);
+      if (lm) {
+        lineStart = Number(lm[1]);
+        lineEnd = lm[2] ? Number(lm[2]) : null;
+      }
+    }
+    const qIdx = rest.indexOf("?");
+    if (qIdx >= 0) rest = rest.slice(0, qIdx);
+    let path = rest;
+    try { path = decodeURIComponent(rest); } catch (_) {}
+    if (!path) return null;
+    return { path, lineStart, lineEnd, href: trimmed };
+  }
+
+  function parseSwarmSidecar(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!/^sidecar:\/\/swarm(?:\/|$|\?|#)/i.test(trimmed)) return null;
+    let target = "board";
+    let seq = null;
+    let channel = null;
+    const lower = trimmed.toLowerCase();
+    if (lower.includes("/graph")) target = "graph";
+    else if (lower.includes("/reel") || lower.includes("/frames")) target = "reel";
+    else if (lower.includes("/overview")) target = "overview";
+    const hashMatch = trimmed.match(/#(\d+)$/);
+    if (hashMatch) seq = Number(hashMatch[1]);
+    const qIdx = trimmed.indexOf("?");
+    if (qIdx >= 0) {
+      const qStr = trimmed.slice(qIdx + 1).split("#")[0];
+      const params = new URLSearchParams(qStr);
+      if (!seq && params.get("seq") && /^\d+$/.test(params.get("seq"))) seq = Number(params.get("seq"));
+      if (params.get("channel")) channel = params.get("channel");
+    }
+    if (!seq) {
+      const pathPart = trimmed.split("?")[0].split("#")[0];
+      const tail = pathPart.match(/\/(\d+)$/);
+      if (tail) seq = Number(tail[1]);
+    }
+    return { target, seq, channel, href: trimmed };
+  }
+
+  function resolveEmbedSource(rawSrc) {
+    const trimmed = String(rawSrc ?? "").trim();
+    if (!trimmed) return null;
+    const brain = parseBrainPath(trimmed);
+    if (brain) {
+      if (!/\.(html?)$/i.test(brain.relPath)) return null;
+      if (api.sessionId && brain.convId !== api.sessionId) return null;
+      return {
+        convId: brain.convId,
+        relPath: brain.relPath,
+        url: brainMediaUrl(brain.convId, brain.relPath),
+      };
+    }
+    if (api.allowDemoEmbed && /^demo\/[A-Za-z0-9._/-]+\.html?$/i.test(trimmed) && !trimmed.includes("..")) {
+      const relPath = trimmed.slice(5);
+      return {
+        convId: api.sessionId || "demo",
+        relPath,
+        url: trimmed,
+      };
+    }
+    return null;
+  }
+
+  function renderAgentEmbedHtml(attrs) {
+    const srcMatch = String(attrs || "").match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+    if (!srcMatch) return null;
+    const rawSrc = unescapeHtml(srcMatch[1] || srcMatch[2] || srcMatch[3] || "");
+    const resolved = resolveEmbedSource(rawSrc);
+    if (!resolved) return null;
+    const fileName = resolved.relPath.split("/").pop() || "widget.html";
+    return `<div class="agent-embed" data-embed-conv="${escapeHtml(resolved.convId)}" data-embed-path="${escapeHtml(resolved.relPath)}" data-embed-url="${escapeHtml(resolved.url)}">` +
+      `<button class="embed-expand-btn glass" type="button" data-open-artifact-conv="${escapeHtml(resolved.convId)}" data-open-artifact-path="${escapeHtml(resolved.relPath)}" data-open-artifact-url="${escapeHtml(resolved.url)}" aria-label="Open full screen">` +
+      `<span class="sym" style="--sym-size:15px" aria-hidden="true">open_in_full</span>` +
+      `</button>` +
+      `<div class="agent-embed-stage">` +
+      `<iframe class="agent-embed-frame" sandbox="allow-scripts" scrolling="no" title="${escapeHtml(fileName)}"></iframe>` +
+      `</div></div>`;
+  }
+
+  function safeUrl(raw, kind) {
     const trimmed = String(raw ?? "").trim();
     if (!trimmed) return "";
-    if (/^(https?:|mailto:|swarm:|blob:|data:image\/)/i.test(trimmed)) return trimmed;
-    if (trimmed.startsWith("/") || trimmed.startsWith("#")) return trimmed;
+    if (kind === "img") {
+      const brain = parseBrainPath(trimmed);
+      if (brain) return brainMediaUrl(brain.convId, brain.relPath);
+      if (/^(https?:|swarm:|blob:|data:image\/)/i.test(trimmed)) return trimmed;
+      if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+      return "";
+    }
+    // Links (<a>): disallow swarm:, data:, blob:, javascript:, and relative / paths.
+    if (/^(https?:|mailto:)/i.test(trimmed)) return trimmed;
+    if (trimmed.startsWith("#")) return trimmed;
     return "";
+  }
+
+  // agy names a conversation (a worker, usually) as [name](conversation://<id>).
+  function parseConversationLink(raw) {
+    const m = String(raw ?? "").trim().match(/^conversation:\/\/([A-Za-z0-9_-]+)\/?$/i);
+    return m ? m[1] : null;
+  }
+
+  function renderLinkHtml(label, rawUrl) {
+    const unescaped = unescapeHtml(rawUrl);
+    const conv = parseConversationLink(unescaped);
+    if (conv) {
+      const special = api.conversationLink && api.conversationLink(conv, label);
+      return special || `<span class="member-ref" role="link" data-open-member="${escapeHtml(conv)}"><span class="member-ref-name">${label}</span></span>`;
+    }
+    const sidecar = parseSwarmSidecar(unescaped);
+    if (sidecar) {
+      const seqAttr = sidecar.seq ? ` data-open-swarm-seq="${sidecar.seq}"` : "";
+      const chAttr = sidecar.channel ? ` data-open-swarm-channel="${escapeHtml(sidecar.channel)}"` : "";
+      return `<a class="md-link-swarm" href="${escapeHtml(sidecar.href)}" data-open-swarm-target="${escapeHtml(sidecar.target)}"${seqAttr}${chAttr}>${label}</a>`;
+    }
+    if (/^file:\/\//i.test(unescaped)) {
+      const brain = parseBrainPath(unescaped);
+      if (brain) {
+        const url = brainMediaUrl(brain.convId, brain.relPath);
+        return `<a class="md-link-artifact" href="${escapeHtml(unescaped)}" data-open-artifact-conv="${escapeHtml(brain.convId)}" data-open-artifact-path="${escapeHtml(brain.relPath)}" data-open-artifact-url="${escapeHtml(url)}">${label}</a>`;
+      }
+      const file = parseFileLink(unescaped);
+      if (file) {
+        const ls = file.lineStart ? ` data-line-start="${file.lineStart}"` : "";
+        const le = file.lineEnd ? ` data-line-end="${file.lineEnd}"` : "";
+        return `<a class="md-link-file" href="${escapeHtml(file.href)}" data-open-file-path="${escapeHtml(file.path)}"${ls}${le}>${label}</a>`;
+      }
+      return label;
+    }
+    const safe = safeUrl(unescaped, "link");
+    if (!safe) return label;
+    return `<a href="${escapeHtml(safe)}" rel="noopener noreferrer">${label}</a>`;
   }
 
   // ---- Lightweight syntax highlighter ---------------------------------------
@@ -175,7 +367,71 @@
     return out.join("");
   }
 
+  // ---- Math -----------------------------------------------------------------
+  // $...$ and \(...\) inline, $$...$$ and \[...\] displayed. A $ opens math only before a
+  // non-space and closes only after one, and not before a digit, so "$5 and $6" stays text.
+
+  const INLINE_MATH = /\$\$(.+?)\$\$|\\\[(.+?)\\\]|\\\((.+?)\\\)|\$(?=\S)((?:\\.|[^$\\])*?[^\s\\])\$(?!\d)/g;
+  const mathCache = new Map();
+
+  function renderMath(tex, display) {
+    const key = `${display ? "D" : "I"}${tex}`;
+    let html = mathCache.get(key);
+    if (html === undefined) {
+      try {
+        html = window.katex.renderToString(tex, { displayMode: display, throwOnError: false, strict: "ignore", maxExpand: 500 });
+      } catch (_) {
+        html = `<code>${escapeHtml(tex)}</code>`;
+      }
+      if (mathCache.size > 800) mathCache.clear();
+      mathCache.set(key, html);
+    }
+    return html;
+  }
+
+  // A line that opens a displayed formula: $$ or \[ at its start.
+  const MATH_OPEN = /^(\$\$|\\\[)/;
+
+  // The TeX of a displayed formula starting at lines[i], and the line after it; null when it never closes.
+  function mathBlock(lines, i) {
+    const first = lines[i].trim();
+    const close = first.startsWith("$$") ? "$$" : "\\]";
+    const rest = first.slice(2);
+    if (rest.trimEnd().endsWith(close)) {
+      return { tex: rest.trimEnd().slice(0, -close.length), next: i + 1 };
+    }
+    if (rest.includes(close)) return null;
+    const body = [rest];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const t = lines[j].trimEnd();
+      if (t.endsWith(close)) {
+        body.push(t.slice(0, -close.length));
+        return { tex: body.join("\n"), next: j + 1 };
+      }
+      body.push(lines[j]);
+    }
+    return null;
+  }
+
+  // Replaces each rendered formula in a (cloned) tree with its TeX, so copied and quoted text reads
+  // as the source rather than KaTeX's glyphs.
+  function mathToTex(root) {
+    for (const el of root.querySelectorAll(".katex")) {
+      const tex = el.querySelector('annotation[encoding="application/x-tex"]');
+      if (!tex) continue;
+      const box = el.parentElement && el.parentElement.classList.contains("katex-display") ? el.parentElement : null;
+      (box || el).replaceWith(box ? `$$${tex.textContent}$$` : `$${tex.textContent}$`);
+    }
+    return root;
+  }
+
   // ---- Inline Markdown ------------------------------------------------------
+
+  // Characters a bare URL never runs into: whitespace, < (escaped as &lt;), CJK ideographs, kana,
+  // hangul, and CJK / full-width punctuation such as ，。：）】「」.
+  const URL_STOP = "\\s<\\u2E80-\\u303F\\u3040-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF\\uFE30-\\uFE4F\\uFF00-\\uFFEF";
+  const BARE_URL = new RegExp(
+    `(^|[^A-Za-z0-9/@.:=&;-]|&(?:gt|quot|#39);)(https?:\\/\\/(?:(?!&(?:lt|gt|quot|#39);)[^${URL_STOP}])+)`, "g");
 
   function renderInline(src) {
     const tokens = [];
@@ -191,34 +447,76 @@
       return hold(special || `<code>${escapeHtml(inner)}</code>`);
     });
 
+    // 1b. Math, before anything reads its _ * [ ] as Markdown; \$ is a literal dollar.
+    s = s.replace(/\\\$/g, () => hold("$"));
+    s = s.replace(INLINE_MATH, (m, dd, bracket, paren, single) => {
+      const display = dd !== undefined || bracket !== undefined;
+      const tex = dd ?? bracket ?? paren ?? single;
+      if (!tex.trim()) return m;
+      return hold(display ? `<span class="md-math">${renderMath(tex, true)}</span>` : renderMath(tex, false));
+    });
+
+    // 1c. <agent-embed src="file:///.../brain/<conv>/*.html">...</agent-embed> BEFORE HTML escaping.
+    s = s.replace(/<agent-embed\b([^>]*?)(?:\/>|>([\s\S]*?)<\/agent-embed>)/gi, (m, attrs) => {
+      const embedHtml = renderAgentEmbedHtml(attrs);
+      return embedHtml ? hold(embedHtml) : m;
+    });
+
+    // 1d. Backslash escapes (\* \_ \[ ...) stay literal. After math, which owns \( \[ and \$.
+    s = s.replace(/\\([\\`*_{}\[\]()#+\-.!~|<>])/g, (_, ch) => hold(escapeHtml(ch)));
+
     // 2. Escape remaining raw HTML
     s = escapeHtml(s);
 
     // 3. Images ![alt](url)
     s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
-      const safe = safeUrl(url);
+      const safe = safeUrl(unescapeHtml(url), "img");
       if (!safe) return alt;
-      return hold(`<img src="${escapeHtml(safe)}" alt="${alt}" loading="lazy">`);
+      return hold(`<img src="${escapeHtml(safe)}" alt="${alt}" loading="lazy" data-md-img="1">`);
     });
 
     // 4. Links [label](url)
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
-      const safe = safeUrl(url);
-      if (!safe) return label;
-      return hold(`<a href="${escapeHtml(safe)}" rel="noopener noreferrer">${label}</a>`);
+    // A URL may hold one level of balanced parentheses: [x](https://en.wikipedia.org/wiki/Foo_(bar)).
+    s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (_, label, url) => {
+      return hold(renderLinkHtml(label, url));
     });
 
-    // 5. Bare URLs
-    s = s.replace(/(^|[\s(>])(https?:\/\/[^\s<)]+[^\s<).,!?:;\]])/g, (m, pre, url) => {
-      return pre + hold(`<a href="${escapeHtml(url)}" rel="noopener noreferrer">${url}</a>`);
+    // 5. Bare URLs, as agents write them: next to CJK text and full-width punctuation, inside
+    // **bold**, in <angle brackets>. A URL stops at whitespace, CJK characters and full-width
+    // punctuation; trailing ASCII punctuation, emphasis markers and an unbalanced ) stay outside.
+    s = s.replace(/&lt;(https?:\/\/[^\s<>]+?)&gt;/g, (m, url) => {
+      const safe = safeUrl(unescapeHtml(url), "link");
+      return safe ? hold(`<a href="${escapeHtml(safe)}" rel="noopener noreferrer">${escapeHtml(safe)}</a>`) : m;
+    });
+    s = s.replace(BARE_URL, (m, pre, url) => {
+      let trailing = "";
+      for (;;) {
+        if (/[.,!?:;\]*_~'"]$/.test(url) && !/&amp;$/.test(url)) {
+          trailing = url.slice(-1) + trailing;
+          url = url.slice(0, -1);
+        } else if (/&(?:quot|#39);$/.test(url)) {
+          const ent = url.match(/&(?:quot|#39);$/)[0];
+          trailing = ent + trailing;
+          url = url.slice(0, -ent.length);
+        } else if (url.endsWith(")") && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) {
+          trailing = ")" + trailing;
+          url = url.slice(0, -1);
+        } else break;
+      }
+      const safe = safeUrl(unescapeHtml(url), "link");
+      if (!safe) return m;
+      const escaped = escapeHtml(safe);
+      return pre + hold(`<a href="${escaped}" rel="noopener noreferrer">${escaped}</a>`) + trailing;
     });
 
     // 6. Bold / Italic / Strikethrough
-    s = s.replace(/\*\*([^*]+?)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/__([^_]+?)__/g, "<strong>$1</strong>");
-    s = s.replace(/~~([^~]+?)~~/g, "<del>$1</del>");
-    s = s.replace(/(^|[^\w*])\*([^*\n]+?)\*(?!\*)/g, "$1<em>$2</em>");
-    s = s.replace(/(^|[^\w_])_([^_\n]+?)_(?!\w)/g, "$1<em>$2</em>");
+    // Unlike CommonMark, the punctuation or CJK text around a marker never matters (agents write
+    // **标题（注）**：…); only the inside must not start or end with a space, so 2 * 3 * 4 stays text.
+    s = s.replace(/\*\*(?=\S)([^*]*?[^*\s])\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/__(?=\S)([^_]*?[^_\s])__/g, "<strong>$1</strong>");
+    s = s.replace(/~~(?=\S)([^~]*?[^~\s])~~/g, "<del>$1</del>");
+    s = s.replace(/(^|[^\w*])\*(?=\S)([^*\n]*?[^*\s])\*(?!\*)/g, "$1<em>$2</em>");
+    s = s.replace(/(^|[^\w_])_(?=\S)([^_\n]*?[^_\s])_(?!\w)/g, "$1<em>$2</em>");
 
     // Restore placeholders
     s = s.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
@@ -239,19 +537,92 @@
     return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
   }
 
+  const ALERT_META = {
+    note: { icon: "info", label: "Note" },
+    tip: { icon: "lightbulb", label: "Tip" },
+    important: { icon: "priority_high", label: "Important" },
+    warning: { icon: "warning", label: "Warning" },
+    caution: { icon: "report", label: "Caution" },
+  };
+
+  function renderAlert(kind, bodyLines) {
+    const meta = ALERT_META[kind] || ALERT_META.note;
+    const bodyMd = bodyLines.join("\n").trim();
+    const bodyHtml = bodyMd ? render(bodyMd) : "";
+    return `<div class="md-alert md-alert-${kind}" role="note">` +
+      `<div class="md-alert-title"><span class="sym" style="--sym-size:15px" aria-hidden="true">${meta.icon}</span><span>${meta.label}</span></div>` +
+      `${bodyHtml ? `<div class="md-alert-body">${bodyHtml}</div>` : ""}` +
+      `</div>`;
+  }
+
+  function splitCarouselSlides(codeLines) {
+    const slides = [];
+    let cur = [];
+    let fenceChar = null;
+    let fenceLen = 0;
+    for (const line of codeLines) {
+      const t = line.trim();
+      const fm = t.match(/^(`{3,}|~{3,})/);
+      if (fm) {
+        if (!fenceChar) {
+          fenceChar = fm[1][0];
+          fenceLen = fm[1].length;
+        } else if (fm[1][0] === fenceChar && fm[1].length >= fenceLen && t.replace(new RegExp(`\\${fenceChar}`, "g"), "").trim() === "") {
+          fenceChar = null;
+          fenceLen = 0;
+        }
+        cur.push(line);
+        continue;
+      }
+      if (!fenceChar && /^<!--\s*slide\s*-->$/i.test(t)) {
+        slides.push(cur.join("\n").trim());
+        cur = [];
+        continue;
+      }
+      cur.push(line);
+    }
+    slides.push(cur.join("\n").trim());
+    return slides.filter((s) => s.length > 0);
+  }
+
+  function renderCarousel(codeLines) {
+    const slides = splitCarouselSlides(codeLines);
+    if (!slides.length) return "";
+    const slideHtml = slides.map((slideMd, idx) =>
+      `<div class="md-carousel-slide" data-slide-idx="${idx}">${render(slideMd)}</div>`
+    ).join("");
+    const navHtml = slides.length > 1
+      ? `<div class="md-carousel-nav">` +
+        `<button class="md-carousel-btn" type="button" data-carousel-dir="-1" aria-label="Previous slide" disabled>` +
+        `<span class="sym" style="--sym-size:18px" aria-hidden="true">chevron_left</span></button>` +
+        `<div class="md-carousel-dots" role="tablist">${slides.map((_, idx) =>
+          `<button class="md-carousel-dot${idx === 0 ? " active" : ""}" type="button" role="tab" aria-selected="${idx === 0 ? "true" : "false"}" aria-label="Slide ${idx + 1}" data-carousel-to="${idx}"></button>`
+        ).join("")}</div>` +
+        `<button class="md-carousel-btn" type="button" data-carousel-dir="1" aria-label="Next slide">` +
+        `<span class="sym" style="--sym-size:18px" aria-hidden="true">chevron_right</span></button>` +
+        `</div>`
+      : "";
+    return `<div class="md-carousel" data-carousel-count="${slides.length}">` +
+      `<div class="md-carousel-track">${slideHtml}</div>${navHtml}</div>`;
+  }
+
   function renderCodeBlock(code, lang) {
     const cleanLang = String(lang || "").trim().split(/\s+/)[0] || "";
+    if (cleanLang.toLowerCase() === "mermaid") {
+      return `<div class="md-mermaid" data-mermaid-src="${escapeHtml(code)}">` +
+        `<pre class="md-mermaid-fallback"><code>${escapeHtml(code)}</code></pre></div>`;
+    }
     const highlighted = highlight(code, cleanLang);
     return `<div class="md-code">` +
       `<div class="md-code-head">` +
       `<span class="md-code-lang">${escapeHtml(cleanLang || "code")}</span>` +
       `<button class="md-copy-btn" type="button" data-copy-code="1">` +
-      `<span class="sym" style="--sym-url:url('symbols/content_copy.svg');--sym-size:13px"></span>` +
+      `<span class="sym" style="--sym-size:13px" aria-hidden="true">content_copy</span>` +
       `<span>Copy</span></button></div>` +
       `<pre><code>${highlighted}</code></pre></div>`;
   }
 
-  const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.+)$/;
+  const LIST_ITEM = /^(\s*)([-*+•]|\d+[.)])\s+(.+)$/;
 
   // Removes the indentation the non-blank lines share.
   function dedent(lines) {
@@ -262,8 +633,13 @@
   }
 
   function render(markdown) {
+    return renderBlocks(markdown).join("");
+  }
+
+  // The top-level blocks one by one, so a streaming message can replace only the block that changed.
+  function renderBlocks(markdown) {
     const text = String(markdown ?? "").replace(/\r\n?/g, "\n").trim();
-    if (!text) return "";
+    if (!text) return [];
 
     const lines = text.split("\n");
     const out = [];
@@ -275,7 +651,7 @@
 
       if (!trimmed) { i += 1; continue; }
 
-      // Fenced code block (``` or ~~~)
+      // Fenced code block (``` or ~~~) or ````carousel
       const fence = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
       if (fence) {
         const marker = fence[1][0];
@@ -292,8 +668,44 @@
           codeLines.push(lines[i]);
           i += 1;
         }
-        out.push(renderCodeBlock(codeLines.join("\n"), lang));
+        const cleanLang = lang.split(/\s+/)[0].toLowerCase();
+        if (cleanLang === "carousel") {
+          const cHtml = renderCarousel(codeLines);
+          if (cHtml) out.push(cHtml);
+        } else {
+          out.push(renderCodeBlock(codeLines.join("\n"), lang));
+        }
         continue;
+      }
+
+      // Block-level <agent-embed src="..."></agent-embed>
+      if (/^<agent-embed\b/i.test(trimmed)) {
+        const embedLines = [raw];
+        let j = i;
+        while (j < lines.length && !/(\/>|<\/agent-embed>)\s*$/i.test(lines[j].trim())) {
+          j += 1;
+          if (j < lines.length) embedLines.push(lines[j]);
+        }
+        const joined = embedLines.join("\n").trim();
+        const em = joined.match(/^<agent-embed\b([^>]*?)(?:\/>|>([\s\S]*?)<\/agent-embed>)$/i);
+        if (em) {
+          const embedHtml = renderAgentEmbedHtml(em[1]);
+          if (embedHtml) {
+            out.push(embedHtml);
+            i = j + 1;
+            continue;
+          }
+        }
+      }
+
+      // Displayed math: $$ ... $$ or \[ ... \], on one line or several.
+      if (MATH_OPEN.test(trimmed)) {
+        const block = mathBlock(lines, i);
+        if (block && block.tex.trim()) {
+          out.push(`<div class="md-math">${renderMath(block.tex.trim(), true)}</div>`);
+          i = block.next;
+          continue;
+        }
       }
 
       // Heading
@@ -328,31 +740,31 @@
           bodyRows.push(parseTableRow(rowLine));
           i += 1;
         }
-        // A cell's content in one span, so a card line has exactly two parts: the column name and the value.
-        const cellHtml = (cell) => {
-          const html = renderInline(cell ?? "");
-          return html ? `<span>${html}</span>` : "";
-        };
         const heads = header.map((cell) => renderInline(cell));
-        // Each cell carries its column's name, so a narrow screen can show a row as a card of "name  value" lines.
-        const labels = heads.map((h) => h.replace(/<[^>]*>/g, "").replace(/"/g, "&quot;"));
         const ths = heads.map((h, idx) => `<th style="text-align:${aligns[idx] || "left"}">${h}</th>`).join("");
         const trs = bodyRows.map((row) =>
-          `<tr>${header.map((_, idx) => `<td data-label="${labels[idx]}" style="text-align:${aligns[idx] || "left"}">${cellHtml(row[idx])}</td>`).join("")}</tr>`
+          `<tr>${header.map((_, idx) => `<td style="text-align:${aligns[idx] || "left"}">${renderInline(row[idx] ?? "")}</td>`).join("")}</tr>`
         ).join("");
         const cols = Math.min(Math.max(header.length, 1), 8);
         out.push(`<div class="md-table-wrap md-cols-${cols}"><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
         continue;
       }
 
-      // Blockquote
+      // Blockquote or GitHub Alert (> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION])
       if (trimmed.startsWith(">")) {
         const qLines = [];
         while (i < lines.length && lines[i].trim().startsWith(">")) {
           qLines.push(lines[i].trim().replace(/^>\s?/, ""));
           i += 1;
         }
-        out.push(`<blockquote>${render(qLines.join("\n"))}</blockquote>`);
+        const alertMatch = qLines.length && qLines[0].trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/i);
+        if (alertMatch) {
+          const kind = alertMatch[1].toLowerCase();
+          const rest = alertMatch[2] ? [alertMatch[2], ...qLines.slice(1)] : qLines.slice(1);
+          out.push(renderAlert(kind, rest));
+        } else {
+          out.push(`<blockquote>${render(qLines.join("\n"))}</blockquote>`);
+        }
         continue;
       }
 
@@ -380,7 +792,7 @@
           while (body.length && !body[body.length - 1].trim()) body.pop();
           // Lines right under the item that start no block of their own continue its text.
           const textLines = [m[3]];
-          while (body.length && body[0].trim() && !/^(`{3,}|~{3,}|#{1,6}\s|>)/.test(body[0].trim()) && !LIST_ITEM.test(body[0])) {
+          while (body.length && body[0].trim() && !/^(`{3,}|~{3,}|#{1,6}\s|>|\$\$|\\\[)/.test(body[0].trim()) && !LIST_ITEM.test(body[0])) {
             textLines.push(body.shift().trim());
           }
           const rest = dedent(body);
@@ -411,21 +823,345 @@
         const curT = cur.trim();
         if (!curT) break;
         if (/^(`{3,}|~{3,})/.test(curT)) break;
+        if (para.length && /^<agent-embed\b/i.test(curT)) break;
+        if (para.length && MATH_OPEN.test(curT) && mathBlock(lines, i)) break;
         if (/^#{1,6}\s+/.test(curT)) break;
         if (curT.startsWith(">")) break;
-        if (/^(\s*)([-*+]|\d+[.)])\s+/.test(cur)) break;
+        if (/^(\s*)([-*+•]|\d+[.)])\s+/.test(cur)) break;
         if (/^([-*_])\1{2,}$/.test(curT.replace(/\s+/g, ""))) break;
         if (curT.includes("|") && i + 1 < lines.length && isTableDivider(lines[i + 1])) break;
         para.push(renderInline(curT));
         i += 1;
       }
       if (para.length) out.push(`<p>${para.join("<br>")}</p>`);
+      else i += 1;
     }
 
-    return out.join("");
+    return out;
   }
 
-  // inlineCode(text) may return HTML to show instead of a plain code span (the app links member names).
-  const api = { render, highlight, escapeHtml, inlineCode: null };
+  // ---- Offline Mermaid lazy loader & theme-aware renderer -------------------
+
+  const MERMAID_SUPPORTED = /^(?:flowchart|graph|sequenceDiagram|stateDiagram(?:-v2)?|classDiagram|erDiagram|xychart-beta)\b/i;
+  let mermaidLoadPromise = null;
+  let mermaidInitializedTheme = null;
+  let mermaidSeq = 0;
+
+  function loadMermaid() {
+    if (window.mermaid && typeof window.mermaid.render === "function") {
+      return Promise.resolve(window.mermaid);
+    }
+    if (mermaidLoadPromise) return mermaidLoadPromise;
+    mermaidLoadPromise = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "vendor/mermaid.min.js";
+      s.async = true;
+      s.onload = () => {
+        if (window.mermaid) resolve(window.mermaid);
+        else reject(new Error("mermaid global missing"));
+      };
+      s.onerror = () => {
+        mermaidLoadPromise = null;
+        reject(new Error("failed to load vendor/mermaid.min.js"));
+      };
+      document.head.appendChild(s);
+    });
+    return mermaidLoadPromise;
+  }
+
+  function mermaidThemeVars(dark) {
+    const font = '-apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
+    if (dark) {
+      return {
+        fontFamily: font,
+        fontSize: "13px",
+        darkMode: true,
+        background: "transparent",
+        primaryColor: "#26262b",
+        primaryTextColor: "#f5f5f7",
+        primaryBorderColor: "#48484e",
+        secondaryColor: "#1f2530",
+        secondaryTextColor: "#f5f5f7",
+        secondaryBorderColor: "#3a4556",
+        tertiaryColor: "#2c2420",
+        tertiaryTextColor: "#f5f5f7",
+        tertiaryBorderColor: "#504138",
+        lineColor: "#8e8e93",
+        textColor: "#f5f5f7",
+        mainBkg: "#26262b",
+        nodeBorder: "#48484e",
+        clusterBkg: "#1c1c20",
+        clusterBorder: "#3a3a40",
+        edgeLabelBackground: "#1c1c20",
+        actorBkg: "#26262b",
+        actorBorder: "#48484e",
+        actorTextColor: "#f5f5f7",
+        actorLineColor: "#636366",
+        signalColor: "#d1d1d6",
+        signalTextColor: "#f5f5f7",
+        labelBoxBkgColor: "#26262b",
+        labelBoxBorderColor: "#48484e",
+        labelTextColor: "#f5f5f7",
+        noteBkgColor: "#2c291f",
+        noteBorderColor: "#5c5338",
+        noteTextColor: "#f5f5f7",
+        xyChart: {
+          backgroundColor: "transparent",
+          titleColor: "#f5f5f7",
+          xAxisLabelColor: "#aeaeb2",
+          xAxisTitleColor: "#d1d1d6",
+          xAxisTickColor: "#48484e",
+          xAxisLineColor: "#48484e",
+          yAxisLabelColor: "#aeaeb2",
+          yAxisTitleColor: "#d1d1d6",
+          yAxisTickColor: "#48484e",
+          yAxisLineColor: "#48484e",
+          plotColorPalette: "#0a84ff,#30d158,#ff9f0a,#bf5af2,#ff375f,#64d2ff",
+        },
+      };
+    }
+    return {
+      fontFamily: font,
+      fontSize: "13px",
+      darkMode: false,
+      background: "transparent",
+      primaryColor: "#f5f5f7",
+      primaryTextColor: "#1d1d1f",
+      primaryBorderColor: "#d1d1d6",
+      secondaryColor: "#edf4ff",
+      secondaryTextColor: "#1d1d1f",
+      secondaryBorderColor: "#b8d4fe",
+      tertiaryColor: "#f2f8f4",
+      tertiaryTextColor: "#1d1d1f",
+      tertiaryBorderColor: "#b7e1c4",
+      lineColor: "#8e8e93",
+      textColor: "#1d1d1f",
+      mainBkg: "#f5f5f7",
+      nodeBorder: "#d1d1d6",
+      clusterBkg: "#fafafa",
+      clusterBorder: "#e5e5ea",
+      edgeLabelBackground: "#ffffff",
+      actorBkg: "#f5f5f7",
+      actorBorder: "#d1d1d6",
+      actorTextColor: "#1d1d1f",
+      actorLineColor: "#c7c7cc",
+      signalColor: "#3a3a3c",
+      signalTextColor: "#1d1d1f",
+      labelBoxBkgColor: "#f5f5f7",
+      labelBoxBorderColor: "#d1d1d6",
+      labelTextColor: "#1d1d1f",
+      noteBkgColor: "#fff9e6",
+      noteBorderColor: "#f0d78c",
+      noteTextColor: "#1d1d1f",
+      xyChart: {
+        backgroundColor: "transparent",
+        titleColor: "#1d1d1f",
+        xAxisLabelColor: "#636366",
+        xAxisTitleColor: "#3a3a3c",
+        xAxisTickColor: "#d1d1d6",
+        xAxisLineColor: "#d1d1d6",
+        yAxisLabelColor: "#636366",
+        yAxisTitleColor: "#3a3a3c",
+        yAxisTickColor: "#d1d1d6",
+        yAxisLineColor: "#d1d1d6",
+        plotColorPalette: "#007aff,#34c759,#ff9500,#af52de,#ff2d55,#5ac8fa",
+      },
+    };
+  }
+
+  function stripMermaidHeader(src) {
+    return String(src || "")
+      .replace(/^\s*%%\{[\s\S]*?\}%%\s*/, "")
+      .replace(/^\s*---[\s\S]*?---\s*/, "")
+      .replace(/^(?:\s*%%[^\n]*\n)+/, "")
+      .trim();
+  }
+
+  let mermaidQueue = Promise.resolve();
+
+  function renderMermaid(container, theme, onRendered) {
+    if (!container) return Promise.resolve();
+    const targets = Array.from(container.querySelectorAll(".md-mermaid")).filter(
+      (el) => el.dataset.mermaidTheme !== theme && el.dataset.mermaidBusy !== theme
+    );
+    if (!targets.length) return Promise.resolve();
+
+    const dark = theme === "dark";
+    for (const el of targets) el.dataset.mermaidBusy = theme;
+
+    mermaidQueue = mermaidQueue.then(async () => {
+      let mermaid;
+      try {
+        mermaid = await loadMermaid();
+      } catch (_) {
+        for (const el of targets) delete el.dataset.mermaidBusy;
+        return;
+      }
+
+      if (mermaidInitializedTheme !== theme) {
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          suppressErrorRendering: true,
+          theme: "base",
+          themeVariables: mermaidThemeVars(dark),
+          flowchart: { htmlLabels: false, curve: "basis" },
+        });
+        mermaidInitializedTheme = theme;
+      }
+
+      let renderedAny = false;
+      for (const el of targets) {
+        if (!el.isConnected) { delete el.dataset.mermaidBusy; continue; }
+        const raw = el.dataset.mermaidSrc || "";
+        const head = stripMermaidHeader(raw);
+        if (!head || !MERMAID_SUPPORTED.test(head)) {
+          delete el.dataset.mermaidBusy;
+          continue;
+        }
+        const id = `swarm-mmd-${++mermaidSeq}`;
+        try {
+          const result = await mermaid.render(id, raw);
+          if (!el.isConnected) continue;
+          el.innerHTML = `<div class="md-mermaid-svg">${result.svg}</div>`;
+          el.dataset.mermaidTheme = theme;
+          el.classList.add("is-rendered");
+          renderedAny = true;
+        } catch (_) {
+          // Clean up any temp container Mermaid created on failed parse, keeping clean code fallback.
+          const stray = document.getElementById(`d${id}`) || document.getElementById(id);
+          if (stray && stray.parentNode === document.body) stray.remove();
+        } finally {
+          delete el.dataset.mermaidBusy;
+        }
+      }
+      if (renderedAny && typeof onRendered === "function") onRendered();
+    });
+    return mermaidQueue;
+  }
+
+  // Markdown shown as written: every character of the source stays in the text (so copying gives
+  // the source back), and the markers only style what they mark, dimmed, the way an editor
+  // highlights Markdown. For your own messages. atom, when given, is a sticky regex for tokens
+  // shown as atom.html(match) and never parsed further (the app's @mentions).
+  function renderSource(src, atom) {
+    const mk = (s) => `<span class="md-mk">${escapeHtml(s)}</span>`;
+    const isSpace = (c) => c === undefined || /\s/.test(c);
+    const isWord = (c) => c !== undefined && /[\p{L}\p{N}]/u.test(c);
+
+    // The index of the closing marker for an opening one at `from` (just past it), or -1.
+    function findClose(s, from, marker) {
+      for (let j = from; j <= s.length - marker.length; j += 1) {
+        const c = s[j];
+        if (c === "\\") { j += 1; continue; }
+        if (c === "`") {
+          const run = s.slice(j).match(/^`+/)[0];
+          const end = s.indexOf(run, j + run.length);
+          if (end > 0) { j = end + run.length - 1; continue; }
+        }
+        if (!s.startsWith(marker, j) || j === from || isSpace(s[j - 1])) continue;
+        if (marker.length === 1 && (s[j + 1] === marker || s[j - 1] === marker)) continue;
+        if (marker === "_" && isWord(s[j + 1])) continue;
+        return j;
+      }
+      return -1;
+    }
+
+    function inline(s) {
+      let out = "";
+      let i = 0;
+      while (i < s.length) {
+        const c = s[i];
+        const rest = s.slice(i);
+        if (atom) {
+          atom.lastIndex = i;
+          const m = atom.exec(s);
+          if (m && m.index === i && m[0]) { out += atom.html(m); i += m[0].length; continue; }
+        }
+        if (c === "\\" && i + 1 < s.length && /[\\`*_~\[\]()#>!-]/.test(s[i + 1])) {
+          out += mk("\\") + escapeHtml(s[i + 1]);
+          i += 2;
+          continue;
+        }
+        if (c === "`") {
+          const run = rest.match(/^`+/)[0];
+          const end = s.indexOf(run, i + run.length);
+          if (end > i + run.length) {
+            out += `<code class="md-src-code">${mk(run)}${escapeHtml(s.slice(i + run.length, end))}${mk(run)}</code>`;
+            i = end + run.length;
+            continue;
+          }
+          out += escapeHtml(run);
+          i += run.length;
+          continue;
+        }
+        const link = rest.match(/^\[([^\]\n]+)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/);
+        if (link) {
+          out += `<span class="md-src-link">${mk("[")}${inline(link[1])}${mk(`](${link[2]})`)}</span>`;
+          i += link[0].length;
+          continue;
+        }
+        const marker = /^(\*\*|__|~~)/.test(rest) ? rest.slice(0, 2) : (c === "*" || c === "_" ? c : "");
+        if (marker && !isSpace(s[i + marker.length]) && !(marker === "_" && isWord(s[i - 1]))) {
+          const end = findClose(s, i + marker.length, marker);
+          if (end > 0) {
+            const tag = marker === "~~" ? "del" : (marker.length === 2 ? "strong" : "em");
+            out += `<${tag}>${mk(marker)}${inline(s.slice(i + marker.length, end))}${mk(marker)}</${tag}>`;
+            i = end + marker.length;
+            continue;
+          }
+          out += escapeHtml(marker);
+          i += marker.length;
+          continue;
+        }
+        out += escapeHtml(c);
+        i += 1;
+      }
+      return out;
+    }
+
+    const lines = String(src ?? "").replace(/\r\n?/g, "\n").split("\n");
+    let fence = "";
+    return lines.map((line) => {
+      const f = line.match(/^\s*(`{3,}|~{3,})/);
+      if (fence) {
+        if (f && f[1][0] === fence[0] && f[1].length >= fence.length && !line.trim().slice(f[1].length)) {
+          fence = "";
+          return mk(line);
+        }
+        return `<code class="md-src-code md-src-block">${escapeHtml(line)}</code>`;
+      }
+      if (f) {
+        fence = f[1];
+        return mk(line);
+      }
+      let m;
+      if ((m = line.match(/^(\s*(?:>\s?)+)(.*)$/))) return `<span class="md-src-quote">${mk(m[1])}${inline(m[2])}</span>`;
+      if ((m = line.match(/^(\s*#{1,6}\s)(.*)$/))) return `<strong class="md-src-heading">${mk(m[1])}${inline(m[2])}</strong>`;
+      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) return mk(line);
+      if ((m = line.match(/^(\s*(?:[-*+•]|\d{1,9}[.)])\s+(?:\[[ xX]\]\s+)?)(.*)$/))) {
+        return `<span class="md-src-list">${escapeHtml(m[1])}</span>${inline(m[2])}`;
+      }
+      return inline(line);
+    }).join("\n");
+  }
+
+  // inlineCode(text) may return HTML to show instead of a plain code span (the app links member names);
+  // conversationLink(id, labelHtml) the same for a [name](conversation://id) link.
+  const api = {
+    render,
+    renderSource,
+    renderBlocks,
+    highlight,
+    escapeHtml,
+    mathToTex,
+    parseBrainPath,
+    brainMediaUrl,
+    renderMermaid,
+    inlineCode: null,
+    conversationLink: null,
+    sessionId: null,
+    allowDemoEmbed: false,
+  };
   window.SwarmMarkdown = api;
 })();

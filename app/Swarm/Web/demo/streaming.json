@@ -32,8 +32,10 @@
         "name": "run_command",
         "verb": "Ran",
         "icon": "terminal",
-        "summary": "node scripts/web-shots.js /tmp/shots",
-        "status": "running"
+        "summary": "render web screenshots in light and dark",
+        "status": "running",
+        "doing": "Rendering web screenshots in light and dark",
+        "done": "Rendered web screenshots in light and dark"
       }
     },
     {

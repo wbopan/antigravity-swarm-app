@@ -1,9 +1,25 @@
 import Foundation
+#if !targetEnvironment(macCatalyst)
+import GameController
+#endif
 import ObjectiveC.runtime
+import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import WebKit
+
+/// Whether an external hardware keyboard is currently attached (always true on Mac Catalyst).
+@MainActor
+enum HardwareKeyboard {
+    static var isConnected: Bool {
+#if targetEnvironment(macCatalyst)
+        true
+#else
+        GCKeyboard.coalesced != nil
+#endif
+    }
+}
 
 // MARK: - Image normalization (for native PhotosPicker & FileImporter)
 
@@ -13,6 +29,46 @@ enum ImagePrep {
     static let maxLongEdge: CGFloat = 1600
     static let jpegQuality: CGFloat = 0.8
     private static let pngKeepLimit = 2_000_000
+
+    /// Photos from the picker, normalized for sending, in the order they were picked.
+    @MainActor static func photos(_ items: [PhotosPickerItem]) async -> [Attachment] {
+        let selected = Array(items.prefix(maxAttachments))
+        let names = selected.map { _ in ImageCounter.nextName(prefix: "photo", ext: "jpg") }
+        let prepared: [(Int, Attachment)] = await withTaskGroup(of: (Int, Attachment)?.self) { group in
+            for (idx, item) in selected.enumerated() {
+                let name = names[idx]
+                group.addTask {
+                    guard let data = try? await item.loadTransferable(type: Data.self) else { return nil }
+                    let mime = sniffMIME(data) ?? "image/jpeg"
+                    guard let att = await normalizeAsync(data: data, name: name, mime: mime) else { return nil }
+                    return (idx, att)
+                }
+            }
+            var out: [(Int, Attachment)] = []
+            for await result in group {
+                if let result { out.append(result) }
+            }
+            return out
+        }
+        return prepared.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+
+    /// Files from the importer, normalized for sending.
+    @MainActor static func files(_ urls: [URL]) async -> [Attachment] {
+        var out: [Attachment] = []
+        for url in urls.prefix(maxAttachments) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            let data = try? Data(contentsOf: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            guard let data else { continue }
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
+                ?? sniffMIME(data) ?? "application/octet-stream"
+            if let att = await normalizeAsync(data: data, name: url.lastPathComponent, mime: mime) {
+                out.append(att)
+            }
+        }
+        return out
+    }
 
     static func sniffMIME(_ data: Data) -> String? {
         guard data.count >= 12 else { return nil }
@@ -110,11 +166,31 @@ final class ChatMediaCache {
     private let bytesCache = NSCache<NSString, Box>()
     private var drafts: [String: Attachment] = [:]
     private var draftOrder: [String] = []
+    private var draftBytes = 0
+    private let maxDraftBytes = 32 * 1024 * 1024
     private var inFlight: [String: Task<CachedBytes?, Never>] = [:]
+    private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
         bytesCache.totalCostLimit = 64 * 1024 * 1024
         bytesCache.countLimit = 240
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleMemoryWarning() }
+        }
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    private func handleMemoryWarning() {
+        bytesCache.removeAllObjects()
+        removeDrafts(withPrefix: "local-")
+        trimDrafts(maxCount: 16, maxBytes: 4 * 1024 * 1024)
     }
 
     func storeRemote(_ data: Data, mime: String, for apiPath: String) {
@@ -131,14 +207,40 @@ final class ChatMediaCache {
     @discardableResult
     func saveDraft(_ attachment: Attachment, key customKey: String? = nil) -> String {
         let id = customKey ?? attachment.id.uuidString
+        if let old = drafts[id] {
+            draftBytes -= old.data.count
+        }
         drafts[id] = attachment
+        draftBytes += attachment.data.count
         draftOrder.removeAll { $0 == id }
         draftOrder.append(id)
-        if draftOrder.count > 120 {
-            let evict = draftOrder.removeFirst()
-            drafts.removeValue(forKey: evict)
-        }
+        trimDrafts(maxCount: 120, maxBytes: maxDraftBytes)
         return id
+    }
+
+    func removeDraft(_ id: String) {
+        if let old = drafts.removeValue(forKey: id) {
+            draftBytes = max(0, draftBytes - old.data.count)
+        }
+        draftOrder.removeAll { $0 == id }
+    }
+
+    func removeDrafts(_ ids: [String]) {
+        for id in ids { removeDraft(id) }
+    }
+
+    func removeDrafts(withPrefix prefix: String) {
+        let matched = draftOrder.filter { $0.hasPrefix(prefix) }
+        removeDrafts(matched)
+    }
+
+    private func trimDrafts(maxCount: Int, maxBytes: Int) {
+        while (draftOrder.count > maxCount || draftBytes > maxBytes) && draftOrder.count > 1 {
+            let evict = draftOrder.removeFirst()
+            if let old = drafts.removeValue(forKey: evict) {
+                draftBytes = max(0, draftBytes - old.data.count)
+            }
+        }
     }
 
     func draft(_ id: String) -> Attachment? {
@@ -171,6 +273,10 @@ final class ChatMediaCache {
             let path = "/" + String(urlString.dropFirst("swarm://api/".count))
             return await fetchRemote(apiPath: path, api: api)?.data
         }
+        if urlString.hasPrefix("swarm://app/__api/") {
+            let path = "/" + String(urlString.dropFirst("swarm://app/__api/".count))
+            return await fetchRemote(apiPath: path, api: api)?.data
+        }
         if urlString.hasPrefix("/v1/") {
             return await fetchRemote(apiPath: urlString, api: api)?.data
         }
@@ -190,6 +296,9 @@ final class ChatMediaCache {
         let ext = (clean as NSString).pathExtension.lowercased()
         switch ext {
         case "html", "htm": return "text/html; charset=utf-8"
+        case "md", "markdown": return "text/markdown; charset=utf-8"
+        case "txt": return "text/plain; charset=utf-8"
+        case "pdf": return "application/pdf"
         case "css": return "text/css; charset=utf-8"
         case "js", "mjs": return "application/javascript; charset=utf-8"
         case "json": return "application/json; charset=utf-8"
@@ -199,6 +308,7 @@ final class ChatMediaCache {
         case "gif": return "image/gif"
         case "webp": return "image/webp"
         case "heic": return "image/heic"
+        case "woff2": return "font/woff2"
         default:
             return UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
         }
@@ -227,8 +337,17 @@ struct IncomingAttachment: Sendable {
     }
 }
 
+/// One engine on Home's model picker: its models and the one chosen for it.
+struct HomeEngine {
+    var mode: String
+    var name: String
+    var models: [ModelInfo]
+    var model: String?
+}
+
 enum WebAction: Sendable {
-    case send(text: String, mode: String, attachments: [IncomingAttachment])
+    /// `targetId`: the member an "@name " tag at the start of the draft sends to (the tag is not in `text`).
+    case send(text: String, mode: String, targetId: String?, attachments: [IncomingAttachment])
     case createSession(mode: String, folder: String, model: String?, text: String, attachments: [IncomingAttachment])
     case stop
     case retry(itemId: String)
@@ -238,15 +357,25 @@ enum WebAction: Sendable {
     case setMode(mode: String)
     case setFolder(folder: String)
     case openSession(sessionId: String)
-    case answer(questionId: String, value: String)
+    case answer(questionId: String, payload: String)
     case openStep(itemId: String)
+    case openReasoning(fromId: String)
+    case openBoardMessage(BoardMessage)
     case openMember(sessionId: String)
-    case clearTarget
+    case openLink(url: URL)
+    case openArtifact(sessionId: String?, relPath: String, url: String?)
+    case openSwarmPane(target: String?, seq: Int?, channel: String?)
+    /// The swarm map's selected member changed (nil: none).
+    case mapSelect(name: String?)
+    case openReel(frameId: String?, seq: Int?)
+    case openFileLink(path: String, lineStart: Int?, lineEnd: Int?, href: String?)
     case pickPhotos
     case pickFiles
     case previewImage(urls: [String], index: Int)
     case draftChanged(sessionId: String, text: String)
     case copyText(text: String)
+    case showMarkdown(text: String)
+    case retryLoad
 }
 
 // MARK: - WKWebView subclass (transparent + Liquid Glass + clean iOS keyboard)
@@ -256,34 +385,81 @@ final class SwarmWebView: WKWebView {
     var canReplySelection = false
     /// Invoked when the user picks "Reply" from the native iOS edit menu or Mac Catalyst context menu.
     var onReplySelection: (() -> Void)?
+    /// The selected agent turn's own actions (Copy Message, View Markdown, steps), synced from JS with
+    /// the selection and added to the same menu; a pick goes back to the page by id.
+    var selectionActions: [(id: String, title: String, icon: String)] = []
+    var onSelectionAction: ((String) -> Void)?
+    /// True while a text field inside the page (the composer) has DOM focus (synced from JS).
+    var isEditingText = false
+    /// The container that shows this web view; see `HostContainerView`.
+    weak var owner: HostContainerView?
+    /// Invoked when this web view gains first responder or user interaction, for active-pane routing.
+    var onInteraction: (() -> Void)?
+#if !targetEnvironment(macCatalyst)
+    /// Invoked when `HostContainerView` attaches to a window or changes bounds/safe-area insets.
+    var onLayoutChange: (() -> Void)?
+#endif
+
+    /// WebKit keeps first responder on its inner content view, so check the whole subtree.
+    var containsFirstResponder: Bool {
+        func walk(_ v: UIView) -> Bool { v.isFirstResponder || v.subviews.contains(where: walk) }
+        return walk(self)
+    }
+
+    @discardableResult
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onInteraction?() }
+        return ok
+    }
 
     override func buildMenu(with builder: any UIMenuBuilder) {
         super.buildMenu(with: builder)
         guard builder.system == .context else { return }
         let reply = UICommand(
             title: "Reply",
-            image: Sym.image("reply", size: 16),
+            image: UIImage(systemName: "arrowshape.turn.up.left"),
             action: #selector(replySelection(_:))
         )
         let menu = UIMenu(
             title: "",
             image: nil,
-            identifier: UIMenu.Identifier("swarm.reply"),
+            identifier: UIMenu.Identifier("agentix.reply"),
             options: .displayInline,
             children: [reply]
         )
         builder.insertSibling(menu, beforeMenu: .standardEdit)
+        guard canReplySelection, !selectionActions.isEmpty else { return }
+        let turn = UIMenu(
+            title: "",
+            image: nil,
+            identifier: UIMenu.Identifier("agentix.turn"),
+            options: .displayInline,
+            children: selectionActions.map {
+                UICommand(title: $0.title, image: UIImage(systemName: $0.icon),
+                          action: #selector(selectionAction(_:)), propertyList: $0.id)
+            }
+        )
+        builder.insertSibling(turn, afterMenu: .standardEdit)
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(replySelection(_:)) {
             return canReplySelection
         }
+        if action == #selector(selectionAction(_:)) {
+            return canReplySelection && !selectionActions.isEmpty
+        }
         return super.canPerformAction(action, withSender: sender)
     }
 
     @objc private func replySelection(_ sender: Any?) {
         onReplySelection?()
+    }
+
+    @objc private func selectionAction(_ sender: Any?) {
+        guard let id = (sender as? UICommand)?.propertyList as? String else { return }
+        onSelectionAction?(id)
     }
 
 #if !targetEnvironment(macCatalyst)
@@ -327,12 +503,23 @@ final class ChatWebHost {
     let webView: SwarmWebView
     var apiProvider: (() -> API)?
     var onAction: ((WebAction) -> Void)?
+    /// Called when the WebContent process recovers after a termination and reaches `ready`.
+    var onReloadReady: (() -> Void)?
+    /// Called on user interaction inside this host so multi-pane shortcuts route to the active pane.
+    var onInteraction: (() -> Void)? {
+        didSet { webView.onInteraction = onInteraction }
+    }
 
     private let bridge = Bridge()
+    private let initialURL: URL
+    private let hostMode: String?
     private var ready = false
     var isReady: Bool { ready }
+    private var needsFullResync = false
+    private var sentIcons = false
     private var latestBootstrap: [String: Any]?
     private var queuedMessages: [[String: Any]] = []
+    private var currentTheme: String?
 
     // Coalesced patch queue (24 ms throttle window)
     private var pendingPatchSession: String?
@@ -342,24 +529,48 @@ final class ChatWebHost {
     private var pendingRemove = Set<String>()
     private var patchTask: Task<Void, Never>?
 
-    /// Transcript display options, set in a conversation's details and shared by every web view.
-    static let displayDefaults: [String: Any] = ["showEvents": false, "hideThinking": true]
-    private static var display: [String: Bool] {
+    /// Transcript display options, set in Settings > Display and shared by every web view.
+    static let displayDefaults: [String: Any] = ["showEvents": false, "hideThinking": true, "hideRevive": false,
+                                                  "showAgentMessages": false, "textScale": 1.0]
+    private static var display: [String: Double] {
         let d = UserDefaults.standard
-        return ["showEvents": d.bool(forKey: "showEvents"), "hideThinking": d.bool(forKey: "hideThinking")]
+        return ["showEvents": d.bool(forKey: "showEvents") ? 1 : 0, "hideThinking": d.bool(forKey: "hideThinking") ? 1 : 0,
+                "hideRevive": d.bool(forKey: "hideRevive") ? 1 : 0,
+                "showAgentMessages": d.bool(forKey: "showAgentMessages") ? 1 : 0,
+                "textScale": d.double(forKey: "textScale")]
     }
-    private var sentDisplay: [String: Bool] = [:]
-    private var defaultsObserver: NSObjectProtocol?
+    private var sentDisplay: [String: Double] = [:]
+    private nonisolated(unsafe) var defaultsObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var iconObserver: NSObjectProtocol?
+#if !targetEnvironment(macCatalyst)
+    private nonisolated(unsafe) var keyboardObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var hwKeyboardObservers: [NSObjectProtocol] = []
+    private var keyboardVisible = false
+    private var lastKeyboardEndFrame: CGRect = .zero
+    private var lastHardwareKeyboard = HardwareKeyboard.isConnected
+    private var keyboardSettleTask: Task<Void, Never>?
+    private var scrollOffsetObservation: NSKeyValueObservation?
+    private var caretShowTask: Task<Void, Never>?
+#endif
 
-    init() {
+    init(initialURL: String = "swarm://app/index.html", mode: String? = nil) {
+        self.initialURL = URL(string: initialURL) ?? URL(string: "swarm://app/index.html")!
+        self.hostMode = mode
         UserDefaults.standard.register(defaults: Self.displayDefaults)
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(bridge, forURLScheme: "swarm")
         config.userContentController.add(bridge, name: "swarm")
+        if let script = IconIndex.shared.webScript {
+            config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart,
+                                                                    forMainFrameOnly: true))
+            sentIcons = true
+        }
         Self.enableSystemAppearance(config.preferences)
 
         webView = SwarmWebView(frame: .zero, configuration: config)
-        webView.allowsLinkPreview = false
+        // Links get the system menu on long press (iOS) and right click (Mac); `Bridge` builds it
+        // without a page preview.
+        webView.allowsLinkPreview = true
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.underPageBackgroundColor = .clear
@@ -376,32 +587,101 @@ final class ChatWebHost {
         scroll.minimumZoomScale = 1
         scroll.maximumZoomScale = 1
         scroll.bouncesZoom = false
+        // The headers draw their own soft edge (`TopEdgeBlur`); the system's is a hard seam on the
+        // Mac and iPad and would stack on ours on iPhone.
+        scroll.topEdgeEffect.isHidden = true
 
 #if !targetEnvironment(macCatalyst)
+        scrollOffsetObservation = scroll.observe(\.contentOffset) { [weak self] scroll, _ in
+            if scroll.isDragging || scroll.isDecelerating { self?.hideCaretWhileScrolling() }
+        }
         webView.suppressFormAccessoryBar()
 #endif
 
         webView.navigationDelegate = bridge
+        webView.uiDelegate = bridge
         webView.onReplySelection = { [weak self] in
             self?.sendCommand("replySelection")
         }
+        webView.onSelectionAction = { [weak self] id in
+            self?.sendCommand("menuPick", payload: ["menu": "selection", "id": id])
+        }
         bridge.host = self
-        webView.load(URLRequest(url: URL(string: "swarm://app/index.html")!))
+        iconObserver = NotificationCenter.default.addObserver(
+            forName: IconIndex.didLoadNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.injectIconNamesIfReady() }
+        }
+        webView.load(URLRequest(url: self.initialURL))
+#if !targetEnvironment(macCatalyst)
+        // Track the full native keyboard lifecycle so the web layer never relies on lagging
+        // WKWebView visualViewport heuristics (which can freeze --kb-offset > 0 after interactive
+        // swipe-down, IME candidate bar changes, or drawer dismissal), and hold scroll writes while
+        // the keyboard animates.
+        webView.onLayoutChange = { [weak self] in
+            self?.handleLayoutChange()
+        }
+        let center = NotificationCenter.default
+        let kbNames: [Notification.Name] = [
+            UIResponder.keyboardWillShowNotification,
+            UIResponder.keyboardWillHideNotification,
+            UIResponder.keyboardDidHideNotification,
+            UIResponder.keyboardWillChangeFrameNotification,
+            UIResponder.keyboardDidChangeFrameNotification,
+        ]
+        keyboardObservers = kbNames.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let endFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect) ?? .zero
+                let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+                let curveRaw = (note.userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt) ?? 7
+                MainActor.assumeIsolated {
+                    self?.handleKeyboardNotification(name: name, endFrame: endFrame, duration: duration, curveRaw: curveRaw)
+                }
+            }
+        }
+        let hwNames: [Notification.Name] = [
+            .GCKeyboardDidConnect,
+            .GCKeyboardDidDisconnect,
+        ]
+        hwKeyboardObservers = hwNames.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.syncHardwareKeyboard(force: true)
+                }
+            }
+        }
+#endif
     }
 
     deinit {
         patchTask?.cancel()
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+        if let iconObserver { NotificationCenter.default.removeObserver(iconObserver) }
+#if !targetEnvironment(macCatalyst)
+        keyboardSettleTask?.cancel()
+        for observer in keyboardObservers { NotificationCenter.default.removeObserver(observer) }
+        for observer in hwKeyboardObservers { NotificationCenter.default.removeObserver(observer) }
+#endif
     }
 
     // MARK: Swift -> JS messages
 
     func setSession(sessionId: String, title: String, state: String, working: Bool,
                     loading: Bool, placeholder: String,
-                    question: Question?, error: String?, readOnly: Bool, isWorker: Bool,
-                    model: String?, models: [ModelInfo], target: Member?,
-                    items: [Item], members: [Member], hasOlder: Bool, draft: String) {
+                    question: Question?, error: String?, readOnly: Bool, readOnlyText: String, isWorker: Bool,
+                    model: String?, models: [ModelInfo], engine: String = "", folder: String = "", target: Member?,
+                    items: [Item], members: [Member], memberStates: [String: AgentState], artifacts: [ArtifactSummary] = [],
+                    hasOlder: Bool, refreshing: Bool = false, connection: String = "", draft: String,
+                    look: [String: Any] = [:]) {
         clearPendingPatch()
-        webView.canReplySelection = false
+        let prevSession = latestBootstrap?["sessionId"] as? String
+        if prevSession != nil, prevSession != sessionId, ready { hideUntilArrived() }
+        if prevSession != sessionId || readOnly {
+            webView.isEditingText = false
+        }
+        if prevSession != sessionId {
+            webView.canReplySelection = false
+        }
         var payload: [String: Any] = [
             "type": "setSession",
             "sessionId": sessionId,
@@ -413,25 +693,188 @@ final class ChatWebHost {
             "question": question.map(Self.serializeQuestion) ?? NSNull(),
             "error": error ?? NSNull(),
             "readOnly": readOnly,
+            "readOnlyText": readOnlyText,
             "isWorker": isWorker,
             "model": model ?? "",
             "models": models.map { ["id": $0.id, "name": $0.label] },
-            "target": target.map(Self.serializeTarget) ?? NSNull(),
+            "engine": engine,
+            "folder": folder,
+            "target": target.map { Self.serializeTarget($0, members: members) } ?? NSNull(),
             "items": items.map(Self.serializeItem),
-            "members": members.map(Self.serializeMember),
+            "members": Self.serializeMembers(members) { memberStates[$0.id] ?? .idle },
+            "artifacts": Self.serializeArtifacts(artifacts),
             "hasOlder": hasOlder,
+            "refreshing": refreshing,
+            "connection": connection,
             "draft": draft,
+            "look": look,
         ]
-        if let target { payload["target"] = Self.serializeTarget(target) }
+        if let target { payload["target"] = Self.serializeTarget(target, members: members) }
         latestBootstrap = payload
         if ready { deliver(payload) }
     }
 
+    /// Switching chats: the page still shows the previous chat until it has handled `setSession`
+    /// and painted, a frame or more later, and the page then keeps the new transcript hidden until it
+    /// sits at its end (`arrive()` in app.js). A still picture of the previous chat covers the web view
+    /// from the frame of the switch until the page answers `arrived`, and the new chat then replaces
+    /// it in one frame: no blank frame and no scroll is ever seen (hiding the view
+    /// instead showed the window's background for a moment). The timer covers a page that never
+    /// answers.
+    private var hiddenSince = 0
+    private var switchCover: UIView?
+    private func hideUntilArrived() {
+        hiddenSince += 1
+        let mark = hiddenSince
+        // A switch while the previous one is still covered keeps the picture it has: the page
+        // underneath is hidden by now.
+        // The page has no background of its own (the chat's `Color.paper` shows through), so the
+        // picture sits on that color: on its own the new page showed through around the old text.
+        if switchCover == nil, webView.window != nil, let superview = webView.superview,
+           let picture = webView.snapshotView(afterScreenUpdates: false) {
+            let cover = UIView(frame: webView.frame)
+            cover.backgroundColor = .systemBackground
+            cover.isUserInteractionEnabled = false
+            picture.frame = cover.bounds
+            cover.addSubview(picture)
+            superview.insertSubview(cover, aboveSubview: webView)
+            switchCover = cover
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.hiddenSince == mark else { return }
+            self.showArrived()
+        }
+    }
+
+    private func showArrived() {
+        hiddenSince += 1
+        switchCover?.removeFromSuperview()
+        switchCover = nil
+    }
+
+    func setArtifact(sessionId: String, artifact: ArtifactSummary, content: String?, theme: String? = nil) {
+        clearPendingPatch()
+        if let theme { currentTheme = theme }
+        let kind: String = switch artifact.kind {
+        case "markdown", "html", "image": artifact.kind
+        default: "text"
+        }
+        var payload: [String: Any] = [
+            "type": "setArtifact",
+            "sessionId": sessionId,
+            "relPath": artifact.relPath,
+            "name": artifact.name,
+            "kind": kind,
+        ]
+        if let content { payload["content"] = content }
+        if let rawURL = artifact.versionedURL ?? artifact.url {
+            payload["url"] = Self.rewriteMediaURL(rawURL)
+        }
+        if let updatedAt = artifact.updatedAt { payload["updatedAt"] = updatedAt }
+        if let theme = theme ?? currentTheme { payload["theme"] = theme }
+        latestBootstrap = payload
+        if ready { deliver(payload) }
+    }
+
+    /// What the Board pane last sent, so a new post goes over as an append instead of the whole board
+    /// (a big swarm's board is megabytes).
+    private var boardSent: (id: String, count: Int, lastSeq: Int)?
+
+    /// The Board pane (`index.html?mode=board`, `Web/board.js`): members, every post, frames.
+    /// "board" (the Board pane: every post) or "map" (the Overview's swarm map).
+    var boardView = "board"
+
+    func setBoard(swarm: SwarmDetail, coordinator: [String: Any], states: (Member) -> AgentState, theme: String?) {
+        if let theme { currentTheme = theme }
+        let map = boardView == "map"
+        let looks = Looks.members(swarm.members)
+        let members: [[String: Any]] = swarm.members.map { member in
+            var m = Self.serializeMember(member, look: looks[member.name] ?? Looks.member(member), state: states(member))
+            m.removeValue(forKey: "lastPost")
+            if map {
+                m["recent"] = (member.recent ?? []).map { st -> [String: Any] in
+                    var d: [String: Any] = ["kind": st.kind, "text": st.text]
+                    if let icon = st.icon { d["icon"] = icon }
+                    if let ts = st.ts { d["ts"] = ts }
+                    if st.running == true { d["running"] = true }
+                    return d
+                }
+            } else {
+                m.removeValue(forKey: "activity")
+            }
+            return m
+        }
+        let posts = swarm.board.map(Self.serializePost)
+        var sw: [String: Any] = [
+            "id": swarm.id,
+            "title": swarm.title ?? "",
+            "members": members,
+            "channels": (swarm.channels ?? []).map { c -> [String: Any] in
+                ["name": c.name, "archived": c.archived ?? false]
+            },
+            "frames": (swarm.frames ?? []).map { f -> [String: Any] in
+                var d: [String: Any] = ["id": f.id, "url": Self.rewriteMediaURL(f.url)]
+                if let seq = f.seq { d["seq"] = seq }
+                if let caption = f.caption { d["caption"] = caption }
+                if let thumb = f.thumbUrl { d["thumbUrl"] = Self.rewriteMediaURL(thumb) }
+                return d
+            },
+        ]
+        var payload: [String: Any] = ["type": "setBoard", "coordinator": coordinator, "view": boardView]
+        if let theme = theme ?? currentTheme { payload["theme"] = theme }
+        let lastSeq = swarm.board.last?.seq ?? -1
+        let prev = boardSent
+        boardSent = (swarm.id, swarm.board.count, lastSeq)
+        sw["board"] = posts
+        payload["swarm"] = sw
+        latestBootstrap = payload
+        guard ready else { return }
+        if let prev, prev.id == swarm.id, swarm.board.count > prev.count,
+           swarm.board.indices.contains(prev.count - 1), swarm.board[prev.count - 1].seq == prev.lastSeq {
+            var delta = sw
+            delta["board"] = Array(posts[prev.count...])
+            var msg = payload
+            msg["swarm"] = delta
+            msg["append"] = true
+            deliver(msg)
+        } else {
+            deliver(payload)
+        }
+    }
+
+    /// Scrolls the Board pane to a post and opens it.
+    func boardJump(seq: Int) { sendOrQueue(["type": "boardJump", "seq": seq]) }
+
+    func boardScrollTop() { sendOrQueue(["type": "boardTop"]) }
+
+    /// Selects a member on the swarm map (nil clears it) without telling the app back.
+    func mapSelect(_ name: String?) { sendOrQueue(["type": "mapSelect", "name": name ?? ""]) }
+
+    func boardChannel(_ name: String?) { sendOrQueue(["type": "boardChannel", "channel": name ?? NSNull()]) }
+
+    static func serializePost(_ p: Post) -> [String: Any] {
+        var d: [String: Any] = ["seq": p.seq, "agent": p.agent, "text": p.text]
+        if let title = p.title, !title.isEmpty { d["title"] = title }
+        if let time = p.time { d["time"] = time }
+        if let kind = p.kind { d["kind"] = kind }
+        if let channel = p.channel { d["channel"] = channel }
+        return d
+    }
+
+    func setTheme(_ theme: String) {
+        guard currentTheme != theme else { return }
+        currentTheme = theme
+        sendOrQueue(["type": "setTheme", "theme": theme])
+    }
+
     func setHome(mode: String, folders: [Folder], selectedFolder: String?,
-                 model: String?, models: [ModelInfo], active: [SessionSummary],
-                 sending: Bool, error: String?) {
+                 model: String?, models: [ModelInfo], engines: [HomeEngine] = [],
+                 active: [SessionSummary], sending: Bool, error: String?, draft: String = "") {
         clearPendingPatch()
         webView.canReplySelection = false
+        if (latestBootstrap?["type"] as? String) != "setHome" {
+            webView.isEditingText = false
+        }
         let payload: [String: Any] = [
             "type": "setHome",
             "mode": mode,
@@ -440,6 +883,14 @@ final class ChatWebHost {
             "selectedFolder": selectedFolder ?? "",
             "model": model ?? "",
             "models": models.map { ["id": $0.id, "name": $0.label] },
+            "engines": engines.map { e in
+                [
+                    "mode": e.mode,
+                    "name": e.name,
+                    "models": e.models.map { ["id": $0.id, "name": $0.label] },
+                    "model": e.model ?? "",
+                ] as [String: Any]
+            },
             "active": active.map { s in
                 [
                     "id": s.id,
@@ -452,6 +903,7 @@ final class ChatWebHost {
             },
             "sending": sending,
             "error": error ?? NSNull(),
+            "draft": draft,
         ]
         latestBootstrap = payload
         if ready { deliver(payload) }
@@ -487,6 +939,11 @@ final class ChatWebHost {
         }
     }
 
+    /// Saves picked attachments as draft media and adds them to the composer.
+    func stage(_ attachments: [Attachment]) {
+        appendAttachments(attachments.map { (ChatMediaCache.shared.saveDraft($0), $0) })
+    }
+
     func appendAttachments(_ attachments: [(id: String, attachment: Attachment)]) {
         guard !attachments.isEmpty else { return }
         let list: [[String: Any]] = attachments.map { entry in
@@ -502,10 +959,120 @@ final class ChatWebHost {
         sendOrQueue(["type": "appendAttachments", "attachments": list])
     }
 
+    // MARK: Link menu
+
+    /// The menu a link in the page gets on long press or right click: open it as a tap would, open it
+    /// in the system browser, copy it, share it.
+    func linkMenu(for url: URL) -> UIContextMenuConfiguration {
+        let scheme = url.scheme?.lowercased() ?? ""
+        var items: [UIMenuElement] = []
+        switch scheme {
+        case "http", "https":
+            items = [
+                UIAction(title: "Open", image: UIImage(systemName: "safari")) { [weak self] _ in
+                    guard let self else { return }
+                    if let onAction { onAction(.openLink(url: url)) } else { UIApplication.shared.open(url) }
+                },
+                UIAction(title: "Open in Browser", image: UIImage(systemName: "arrow.up.right.square")) { _ in
+                    UIApplication.shared.open(url)
+                },
+                UIAction(title: "Copy Link", image: UIImage(systemName: "link")) { _ in
+                    UIPasteboard.general.url = url
+                },
+                UIAction(title: "Share…", image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
+                    self?.share(url)
+                },
+            ]
+        case "mailto":
+            let address = String(url.absoluteString.dropFirst("mailto:".count)).components(separatedBy: "?")[0]
+            items = [
+                UIAction(title: "New Mail", image: UIImage(systemName: "envelope")) { _ in UIApplication.shared.open(url) },
+                UIAction(title: "Copy Address", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    UIPasteboard.general.string = address.removingPercentEncoding ?? address
+                },
+            ]
+        default:
+            // file://, sidecar:// and the like: the page knows how to open them, so open means a tap.
+            let copy = scheme == "file"
+                ? UIAction(title: "Copy Path", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    UIPasteboard.general.string = url.path(percentEncoded: false)
+                }
+                : UIAction(title: "Copy Link", image: UIImage(systemName: "link")) { _ in
+                    UIPasteboard.general.string = url.absoluteString
+                }
+            items = [
+                UIAction(title: "Open", image: UIImage(systemName: "arrow.up.forward.app")) { [weak self] _ in
+                    self?.clickLink(url)
+                },
+                copy,
+            ]
+        }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+            UIMenu(title: "", children: items)
+        }
+    }
+
+    private func clickLink(_ url: URL) {
+        webView.callAsyncJavaScript(
+            """
+            for (const a of document.querySelectorAll("a[href]")) {
+              if (a.href === href || a.getAttribute("href") === href) { a.click(); break; }
+            }
+            """,
+            arguments: ["href": url.absoluteString],
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
+    }
+
+    private func share(_ url: URL) {
+        guard var top = webView.window?.rootViewController else { return }
+        while let next = top.presentedViewController { top = next }
+        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = webView
+            pop.sourceRect = CGRect(x: webView.bounds.midX, y: webView.bounds.midY, width: 1, height: 1)
+        }
+        top.present(sheet, animated: true)
+    }
+
     func sendCommand(_ name: String, payload: Any? = nil) {
+        if name == "focus" {
+            webView.becomeFirstResponder()
+        }
         var msg: [String: Any] = ["type": "command", "name": name]
         if let payload { msg["payload"] = payload }
         sendOrQueue(msg)
+    }
+
+    /// Room under the toolbar for the native header laid over the page (`ChatHeader`); kept so a
+    /// reloaded page gets it again.
+    var topInset: Double = 0 {
+        didSet { if topInset != oldValue { updateEffectiveTopInset() } }
+    }
+    /// Minimum total top clearance (`webView.safeAreaInsets.top + inset.top`) for panes that ignore
+    /// the split column's navigation-bar safe area on iPadOS.
+    var minTopClearance: Double = 0 {
+        didSet { if minTopClearance != oldValue { updateEffectiveTopInset() } }
+    }
+    var bottomInset: Double = 0 {
+        didSet { if bottomInset != oldValue { sendInset(top: effectiveTopInset, bottom: bottomInset) } }
+    }
+
+    private var lastSentTopInset: Double = 0
+
+    private var effectiveTopInset: Double {
+        guard minTopClearance > 0 else { return topInset }
+        let safeTop = Double(webView.safeAreaInsets.top)
+        return max(topInset, max(0, minTopClearance - safeTop))
+    }
+
+    private func updateEffectiveTopInset(force: Bool = false) {
+        let next = effectiveTopInset
+        guard force || abs(next - lastSentTopInset) > 0.5 else { return }
+        lastSentTopInset = next
+        sendInset(top: next, bottom: bottomInset)
     }
 
     func sendInset(top: Double? = nil, bottom: Double? = nil) {
@@ -565,25 +1132,93 @@ final class ChatWebHost {
         )
     }
 
+    private func injectIconNamesIfReady() {
+        guard ready, !sentIcons, let script = IconIndex.shared.webScript else { return }
+        sentIcons = true
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    fileprivate func handleProcessTerminated() {
+        ready = false
+        sentIcons = false
+        needsFullResync = true
+        clearPendingPatch()
+        queuedMessages.removeAll()
+        webView.canReplySelection = false
+        webView.isEditingText = false
+        Telemetry.log("web_process_terminated")
+        webView.load(URLRequest(url: self.initialURL))
+    }
+
     fileprivate func handleReady() {
         ready = true
-#if targetEnvironment(macCatalyst)
-        let platform = "mac"
-#else
-        let platform = "ios"
-#endif
+        sentIcons = false
+        injectIconNamesIfReady()
         sentDisplay = Self.display
-        deliver(["type": "init", "platform": platform, "display": sentDisplay])
+#if targetEnvironment(macCatalyst)
+        var initMsg: [String: Any] = [
+            "type": "init",
+            "platform": "mac",
+            "hardwareKeyboard": true,
+            "display": sentDisplay,
+        ]
+#else
+        lastHardwareKeyboard = HardwareKeyboard.isConnected
+        var initMsg: [String: Any] = [
+            "type": "init",
+            "platform": "ios",
+            "hardwareKeyboard": lastHardwareKeyboard,
+            "display": sentDisplay,
+            "keyboardOpen": keyboardVisible,
+            "keyboardOffset": 0,
+            "phone": UIDevice.current.userInterfaceIdiom == .phone,
+            "screenRadius": Double(Corner.screen),
+        ]
+#endif
+        if let hostMode { initMsg["mode"] = hostMode }
+        if let currentTheme { initMsg["theme"] = currentTheme }
+        initMsg["sfSymbols"] = Self.sfSymbolMasks
+        deliver(initMsg)
+#if DEBUG
+        // Simulator screenshots of states that need a tap: `-webEval '<js>'` runs once the page is up.
+        if let js = UserDefaults.standard.string(forKey: "webEval"), !js.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.webView.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+#endif
+        let top = effectiveTopInset
+        lastSentTopInset = top
+        if top != 0 || bottomInset != 0 {
+            var insetMsg: [String: Any] = ["type": "inset"]
+            if top != 0 { insetMsg["top"] = top }
+            if bottomInset != 0 { insetMsg["bottom"] = bottomInset }
+            deliver(insetMsg)
+        }
         defaultsObserver = defaultsObserver ?? NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.syncDisplay() }
         }
-        if let latestBootstrap { deliver(latestBootstrap) }
+        if needsFullResync {
+            needsFullResync = false
+            if let onReloadReady {
+                onReloadReady()
+            } else if let latestBootstrap {
+                deliver(latestBootstrap)
+            }
+        } else if let latestBootstrap {
+            deliver(latestBootstrap)
+        }
         if !queuedMessages.isEmpty {
             let pending = queuedMessages
             queuedMessages.removeAll()
-            for msg in pending { deliver(msg) }
+            for msg in pending {
+                if (msg["type"] as? String) == "command", (msg["name"] as? String) == "focus" {
+                    webView.becomeFirstResponder()
+                }
+                deliver(msg)
+            }
         }
     }
 
@@ -593,6 +1228,163 @@ final class ChatWebHost {
         sentDisplay = d
         deliver(["type": "display", "display": d])
     }
+
+#if !targetEnvironment(macCatalyst)
+    private func syncHardwareKeyboard(force: Bool = false) {
+        let connected = HardwareKeyboard.isConnected
+        guard force || connected != lastHardwareKeyboard else { return }
+        lastHardwareKeyboard = connected
+        guard ready else { return }
+        deliver(["type": "hardwareKeyboard", "connected": connected])
+    }
+
+    /// Overlap between `view` and a real docked software keyboard, returning 0 for floating/split
+    /// iPad keyboards and compact external-keyboard shortcut/IME pills (e.g. iPadOS 27's ~69pt `[双]`
+    /// capsule). Inspects `kbInWindow.height` rather than the clipped intersection height so
+    /// interactive drag-to-dismiss of a real software keyboard still tracks smoothly down to 0.
+    static func dockedSoftwareKeyboardOverlap(endFrame: CGRect, in view: UIView) -> CGFloat {
+        guard endFrame.height > 1, let window = view.window else { return 0 }
+        let kbInWindow = window.convert(endFrame, from: nil)
+        let hit = kbInWindow.intersection(window.bounds)
+        guard !hit.isNull, hit.height > 1 else { return 0 }
+        // Ignore floating / split iPad keyboards that hover above the bottom edge.
+        guard kbInWindow.maxY >= window.bounds.maxY - 20 else { return 0 }
+        // Ignore hardware-keyboard compact shortcut bars & narrow floating IME pills.
+        let minFullHeight: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 160 : 140
+        guard kbInWindow.height >= minFullHeight,
+              kbInWindow.width >= window.bounds.width * 0.6 else { return 0 }
+        let viewInWindow = view.convert(view.bounds, to: window)
+        return max(0, viewInWindow.maxY - hit.minY)
+    }
+
+    private func handleKeyboardNotification(name: Notification.Name, endFrame: CGRect, duration: Double, curveRaw: UInt) {
+        let isHide = (name == UIResponder.keyboardWillHideNotification || name == UIResponder.keyboardDidHideNotification)
+        let isDid = (name == UIResponder.keyboardDidHideNotification || name == UIResponder.keyboardDidChangeFrameNotification)
+        lastKeyboardEndFrame = isHide ? .zero : endFrame
+        let anchorView: UIView = webView.owner ?? webView
+        let overlap = isHide ? 0 : Self.dockedSoftwareKeyboardOverlap(endFrame: endFrame, in: anchorView)
+        let visible = overlap > 1
+        keyboardVisible = visible
+
+        webView.owner?.setKeyboardBottomInset(overlap, duration: isDid ? 0 : duration, curveRaw: curveRaw)
+
+        if visible {
+            keyboardSettleTask?.cancel()
+            keyboardSettleTask = nil
+            guard webView.window != nil else { return }
+            let busyMs = isDid ? 0 : Int(duration * 1000) + 150
+            deliverKeyboardViewport(busyMs: busyMs, settled: isDid)
+            return
+        }
+
+        // Keyboard is hiding, hidden, or only an external-keyboard compact pill: unconditionally
+        // zero keyboard state and clear any residual WKWebView scrollView insets once settled.
+        let busyMs = isDid ? 0 : Int(duration * 1000) + 150
+        deliverKeyboardViewport(busyMs: busyMs, settled: isDid)
+        if isDid || overlap == 0 {
+            resetLeakedScrollInsetsIfHidden()
+            scheduleKeyboardHideSettle()
+        }
+    }
+
+#if !targetEnvironment(macCatalyst)
+    /// The composer is `position: fixed` and the transcript scrolls the document. UIKit draws the
+    /// caret at the place WebKit last reported, in document coordinates, and WebKit reports a new one
+    /// only when the scroll settles: until then the caret rode up and down with the transcript
+    /// It is hidden for the length of the scroll.
+    private func hideCaretWhileScrolling() {
+        guard webView.isEditingText else { return }
+        if caretShowTask == nil { setCaret(alpha: 0) }
+        caretShowTask?.cancel()
+        caretShowTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, let self else { return }
+            self.caretShowTask = nil
+            self.setCaret(alpha: 1)
+        }
+    }
+
+    private func setCaret(alpha: CGFloat) {
+        func walk(_ v: UIView) {
+            // UIKit animates the cursor's own alpha to blink it: fade the layer above it instead.
+            if v is UIStandardTextCursorView { v.superview?.layer.sublayers?.first { $0 === v.layer }?.mask = alpha == 0 ? CALayer() : nil }
+            else { v.subviews.forEach(walk) }
+        }
+        walk(webView)
+    }
+#endif
+
+    private func deliverKeyboardViewport(busyMs: Int, settled: Bool) {
+        guard ready else { return }
+        var payload: [String: Any] = [
+            "type": "viewport",
+            "busyMs": busyMs,
+            "keyboardOpen": keyboardVisible,
+            "keyboardOffset": 0,
+        ]
+        if settled { payload["settled"] = true }
+        deliver(payload)
+    }
+
+    private func resetLeakedScrollInsetsIfHidden() {
+        guard !keyboardVisible else { return }
+        let scroll = webView.scrollView
+        if scroll.contentInset != .zero {
+            scroll.contentInset = .zero
+        }
+        if scroll.verticalScrollIndicatorInsets != .zero {
+            scroll.verticalScrollIndicatorInsets = .zero
+        }
+        if !scroll.isTracking && !scroll.isDragging && !scroll.isDecelerating {
+            let minY = -scroll.adjustedContentInset.top
+            let maxY = max(minY, scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height)
+            let clampedY = min(max(scroll.contentOffset.y, minY), maxY)
+            if abs(clampedY - scroll.contentOffset.y) > 0.5 {
+                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: clampedY), animated: false)
+            }
+        }
+        webView.setNeedsLayout()
+    }
+
+    private func scheduleKeyboardHideSettle() {
+        keyboardSettleTask?.cancel()
+        keyboardSettleTask = Task { @MainActor [weak self] in
+            // Pass 1: next runloop tick, after WKWebView's own keyboard observer runs.
+            await Task.yield()
+            guard !Task.isCancelled, let self, !self.keyboardVisible else { return }
+            self.resetLeakedScrollInsetsIfHidden()
+            self.deliverKeyboardViewport(busyMs: 0, settled: true)
+
+            // Pass 2: after WebContent IPC and SwiftUI layout finish settling.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, !self.keyboardVisible else { return }
+            self.resetLeakedScrollInsetsIfHidden()
+            self.deliverKeyboardViewport(busyMs: 0, settled: true)
+            self.keyboardSettleTask = nil
+        }
+    }
+
+    private func handleLayoutChange() {
+        guard webView.window != nil else { return }
+        if minTopClearance > 0 {
+            updateEffectiveTopInset()
+        }
+        if keyboardVisible, !lastKeyboardEndFrame.isEmpty {
+            let anchorView: UIView = webView.owner ?? webView
+            let overlap = Self.dockedSoftwareKeyboardOverlap(endFrame: lastKeyboardEndFrame, in: anchorView)
+            keyboardVisible = overlap > 1
+            webView.owner?.setKeyboardBottomInset(overlap, duration: 0, curveRaw: 7)
+        } else {
+            webView.owner?.setKeyboardBottomInset(0, duration: 0, curveRaw: 7)
+        }
+        if !keyboardVisible {
+            resetLeakedScrollInsetsIfHidden()
+            deliverKeyboardViewport(busyMs: 0, settled: true)
+        } else {
+            deliverKeyboardViewport(busyMs: 0, settled: false)
+        }
+    }
+#endif
 
     fileprivate func didFinishNavigation() {
 #if !targetEnvironment(macCatalyst)
@@ -605,12 +1397,17 @@ final class ChatWebHost {
         switch action {
         case "ready":
             handleReady()
+        case "arrived":
+            showArrived()
         case "send":
+            onInteraction?()
             let text = (body["text"] as? String) ?? ""
             let mode = (body["mode"] as? String) ?? "steer"
             let rawAtts = (body["attachments"] as? [[String: Any]]) ?? []
-            onAction?(.send(text: text, mode: mode, attachments: Self.parseAttachments(rawAtts)))
+            let targetId = (body["targetId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            onAction?(.send(text: text, mode: mode, targetId: targetId, attachments: Self.parseAttachments(rawAtts)))
         case "createSession":
+            onInteraction?()
             let mode = (body["mode"] as? String) ?? "chat"
             let folder = (body["folder"] as? String) ?? ""
             let model = body["model"] as? String
@@ -618,14 +1415,18 @@ final class ChatWebHost {
             let rawAtts = (body["attachments"] as? [[String: Any]]) ?? []
             onAction?(.createSession(mode: mode, folder: folder, model: model, text: text, attachments: Self.parseAttachments(rawAtts)))
         case "stop":
+            onInteraction?()
             onAction?(.stop)
         case "retry":
+            onInteraction?()
             if let id = body["itemId"] as? String { onAction?(.retry(itemId: id)) }
         case "discard":
+            onInteraction?()
             if let id = body["itemId"] as? String { onAction?(.discard(itemId: id)) }
         case "loadOlder":
             onAction?(.loadOlder)
         case "setModel":
+            onInteraction?()
             if let m = body["model"] as? String { onAction?(.setModel(model: m)) }
         case "setMode":
             if let m = body["mode"] as? String { onAction?(.setMode(mode: m)) }
@@ -634,33 +1435,96 @@ final class ChatWebHost {
         case "openSession":
             if let sid = body["sessionId"] as? String { onAction?(.openSession(sessionId: sid)) }
         case "answer":
-            if let qid = body["questionId"] as? String, let val = body["value"] as? String {
-                onAction?(.answer(questionId: qid, value: val))
+            onInteraction?()
+            if let qid = body["questionId"] as? String, let payload = body["payload"] as? String {
+                onAction?(.answer(questionId: qid, payload: payload))
             }
         case "openStep":
+            onInteraction?()
             if let id = body["itemId"] as? String { onAction?(.openStep(itemId: id)) }
+        case "openReasoning":
+            onInteraction?()
+            if let id = body["fromId"] as? String { onAction?(.openReasoning(fromId: id)) }
+        case "openBoardMessage":
+            onInteraction?()
+            if let m = (body["message"] as? [String: Any]).flatMap(BoardMessage.init) { onAction?(.openBoardMessage(m)) }
         case "openMember":
             if let sid = body["sessionId"] as? String { onAction?(.openMember(sessionId: sid)) }
-        case "clearTarget":
-            onAction?(.clearTarget)
+        case "openArtifact":
+            onInteraction?()
+            if let relPath = (body["relPath"] as? String) ?? (body["path"] as? String), !relPath.isEmpty {
+                let sid = body["sessionId"] as? String
+                let url = body["url"] as? String
+                onAction?(.openArtifact(sessionId: sid, relPath: relPath, url: url))
+            }
+        case "openSwarmPane":
+            onInteraction?()
+            let target = body["target"] as? String
+            let seq = body["seq"] as? Int
+            let channel = body["channel"] as? String
+            onAction?(.openSwarmPane(target: target, seq: seq, channel: channel))
+        case "openReel":
+            onInteraction?()
+            let frameId = body["frameId"] as? String
+            let seq = body["seq"] as? Int
+            onAction?(.openReel(frameId: frameId, seq: seq))
+        case "openFileLink":
+            onInteraction?()
+            if let path = body["path"] as? String, !path.isEmpty {
+                let lineStart = body["lineStart"] as? Int
+                let lineEnd = body["lineEnd"] as? Int
+                let href = body["href"] as? String
+                onAction?(.openFileLink(path: path, lineStart: lineStart, lineEnd: lineEnd, href: href))
+            }
         case "pickPhotos":
+            onInteraction?()
             onAction?(.pickPhotos)
         case "pickFiles":
+            onInteraction?()
             onAction?(.pickFiles)
         case "previewImage":
             let urls = (body["urls"] as? [String]) ?? []
             let idx = (body["index"] as? Int) ?? 0
             if !urls.isEmpty { onAction?(.previewImage(urls: urls, index: idx)) }
         case "draftChanged":
+            onInteraction?()
             let sid = (body["sessionId"] as? String) ?? ""
             let text = (body["text"] as? String) ?? ""
             onAction?(.draftChanged(sessionId: sid, text: text))
         case "copyText":
+            onInteraction?()
             if let text = body["text"] as? String { onAction?(.copyText(text: text)) }
+        case "showMarkdown":
+            onInteraction?()
+            if let text = body["text"] as? String { onAction?(.showMarkdown(text: text)) }
+        case "mapSelect":
+            let name = body["name"] as? String
+            onAction?(.mapSelect(name: name?.isEmpty == false ? name : nil))
+        case "retryLoad":
+            onInteraction?()
+            onAction?(.retryLoad)
         case "telemetry":
             if let events = body["events"] as? [[String: Any]] { Telemetry.shared.add(events) }
         case "selectionState":
-            webView.canReplySelection = (body["canReply"] as? Bool) ?? false
+            let canReply = (body["canReply"] as? Bool) ?? false
+            webView.canReplySelection = canReply
+            webView.selectionActions = ((body["actions"] as? [[String: Any]]) ?? []).compactMap {
+                guard let id = $0["id"] as? String, let title = $0["title"] as? String else { return nil }
+                return (id, title, ($0["icon"] as? String) ?? "")
+            }
+            if canReply { onInteraction?() }
+        case "editingState":
+            let editing = (body["editing"] as? Bool) ?? false
+            webView.isEditingText = editing
+            if editing { onInteraction?() }
+        case "menu":
+            onInteraction?()
+            guard let rect = Self.rect(body), let menu = body["menu"] as? String else { break }
+            NativeMenu.present(in: webView, rect: rect, title: body["title"] as? String, rows: NativeMenu.rows(body)) { [weak self] row in
+                var payload: [String: Any] = ["menu": menu]
+                if let index = row.id as? NSNumber { payload["index"] = index } else { payload["id"] = row.id ?? "" }
+                self?.sendCommand("menuPick", payload: payload)
+            }
         default:
             break
         }
@@ -686,29 +1550,60 @@ final class ChatWebHost {
     }
 
     static func serializeQuestion(_ q: Question) -> [String: Any] {
-        [
+        func option(_ o: QuestionOption) -> [String: Any] {
+            ["id": o.id ?? "", "name": o.name ?? "Option", "recommended": o.recommended ?? false]
+        }
+        return [
             "id": q.id,
             "title": q.title,
-            "options": q.options.map { ["id": $0.id ?? "", "name": $0.name ?? "Option"] },
+            "options": q.options.map(option),
+            "questions": (q.questions ?? []).map { item -> [String: Any] in
+                ["key": item.key, "title": item.title, "multi": item.multi ?? false,
+                 "options": item.options.map(option), "other": item.other ?? NSNull()]
+            },
         ]
     }
 
-    static func serializeTarget(_ m: Member) -> [String: Any] {
-        [
+    /// The member a message goes to, with the same look as everywhere else in its swarm.
+    static func serializeTarget(_ m: Member, members: [Member]) -> [String: Any] {
+        let look = Looks.members(members)[m.name] ?? Looks.member(m)
+        return [
             "id": m.conversation ?? m.id,
             "name": m.name,
-            "color": Color.metroHex(m.name),
+            "label": m.label,
+            "shape": look.shape,
+            "face": look.face,
+            "color": look.hex,
         ]
     }
 
-    static func serializeMember(_ m: Member) -> [String: Any] {
+    /// The conversation's own avatar for the live area, with its state and pose in the members' terms
+    /// (`Bloub.js` motionOf).
+    static func serializeLook(_ look: Look, state: AgentState?) -> [String: Any] {
+        let wire = (state ?? .idle).wire
+        return ["shape": look.shape, "face": look.face, "color": look.hex, "state": wire.state, "pose": wire.pose]
+    }
+
+    /// Members for a page. Their state is never the member row's own: it comes from `states`, which is
+    /// `AppModel.agentState`, so a page's marks match the native ones.
+    static func serializeMembers(_ members: [Member], states: (Member) -> AgentState) -> [[String: Any]] {
+        let looks = Looks.members(members)
+        return members.map { serializeMember($0, look: looks[$0.name] ?? Looks.member($0), state: states($0)) }
+    }
+
+    static func serializeMember(_ m: Member, look: Look, state: AgentState) -> [String: Any] {
         var out: [String: Any] = [
             "id": m.id,
             "name": m.name,
-            "state": m.state,
-            "color": Color.metroHex(m.name),
+            "label": m.label,
+            "state": state.wire.state,
+            "pose": state.wire.pose,
+            "shape": look.shape,
+            "face": look.face,
+            "color": look.hex,
         ]
         if let role = m.role { out["role"] = role }
+        if let brief = m.brief { out["brief"] = brief }
         if let conv = m.conversation { out["conversation"] = conv }
         if let activity = m.activity { out["activity"] = activity }
         if let last = m.lastPost {
@@ -719,6 +1614,25 @@ final class ChatWebHost {
         }
         if let updated = m.updated { out["updated"] = updated }
         return out
+    }
+
+    static func serializeArtifacts(_ artifacts: [ArtifactSummary]) -> [[String: Any]] {
+        artifacts.map { a in
+            var out: [String: Any] = [
+                "id": a.id,
+                "name": a.name,
+                "relPath": a.relPath,
+                "kind": a.kind,
+                "userFacing": a.userFacing ?? true,
+                "requestFeedback": a.requestFeedback ?? false,
+                "approved": a.approved ?? false,
+            ]
+            if let s = a.summary { out["summary"] = s }
+            if let u = a.updatedAt { out["updatedAt"] = u }
+            if let m = a.mtime { out["mtime"] = m }
+            if let url = a.versionedURL ?? a.url { out["url"] = Self.rewriteMediaURL(url) }
+            return out
+        }
     }
 
     static func serializeItem(_ item: Item) -> [String: Any] {
@@ -762,10 +1676,13 @@ final class ChatWebHost {
         ]
         if let ts = item.ts { out["ts"] = ts }
         if let local = item.local { out["local"] = local }
+        if let ttft = item.ttft { out["ttft"] = ttft }
+        if let v = item.pendingSecs { out["pendingSecs"] = v }
+        if let v = item.prepSecs { out["prepSecs"] = v }
         if let sender = item.sender { out["sender"] = sender }
 
         if item.isStep {
-            out["title"] = StepText.phrase(item)
+            out["title"] = StepText.line(item)
             out["detail"] = StepText.summary(item)
             out["icon"] = StepText.icon(item)
             out["waits"] = StepText.waits(item)
@@ -778,7 +1695,37 @@ final class ChatWebHost {
             if let v = t.verb { toolDict["verb"] = v }
             if let v = t.icon { toolDict["icon"] = v }
             if let v = t.summary { toolDict["summary"] = v }
+            if let v = t.doing { toolDict["doing"] = v }
+            if let v = t.done { toolDict["done"] = v }
+            if let v = t.act { toolDict["act"] = v }
+            if let v = t.detail { toolDict["detail"] = v }
+            if let v = t.secs { toolDict["secs"] = v }
             if let v = t.member { toolDict["member"] = v }
+            if let v = t.post { toolDict["post"] = v }
+            // An answered ask_question renders its questions and answers in the transcript card.
+            if t.name == "ask_question" {
+                if let v = t.args { toolDict["args"] = v }
+                if let v = t.output { toolDict["output"] = v }
+            }
+            if let posts = t.posts {
+                toolDict["posts"] = posts.map { p -> [String: Any] in
+                    var d: [String: Any] = ["text": p.text ?? "", "done": p.done ?? false]
+                    if let v = p.seq { d["seq"] = v }
+                    if let v = p.agent { d["agent"] = v }
+                    return d
+                }
+            }
+            if let art = t.artifact {
+                var artDict: [String: Any] = [:]
+                if let v = art.name { artDict["name"] = v }
+                if let v = art.relPath { artDict["relPath"] = v }
+                if let v = art.kind { artDict["kind"] = v }
+                if let v = art.summary { artDict["summary"] = v }
+                if let v = art.userFacing { artDict["userFacing"] = v }
+                if let v = art.requestFeedback { artDict["requestFeedback"] = v }
+                if let v = art.url { artDict["url"] = Self.rewriteMediaURL(v) }
+                toolDict["artifact"] = artDict
+            }
             out["tool"] = toolDict
         }
         if let atts = item.attachments, !atts.isEmpty {
@@ -801,7 +1748,52 @@ final class ChatWebHost {
         return out
     }
 
-    // MARK: Private WebKit Liquid Glass switch 
+    /// A rect the page sends ({x, y, w, h} in page points), for anchoring a native menu.
+    private static func rect(_ body: [String: Any]) -> CGRect? {
+        guard let r = body["rect"] as? [String: Any],
+              let x = (r["x"] as? NSNumber)?.doubleValue, let y = (r["y"] as? NSNumber)?.doubleValue,
+              let w = (r["w"] as? NSNumber)?.doubleValue, let h = (r["h"] as? NSNumber)?.doubleValue,
+              w > 0, h > 0 else { return nil }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    // MARK: System SF Symbols alpha-mask PNGs for WebView composer controls
+
+    private static let sfSymbolMasks: [String: String] = {
+        let specs: [(name: String, weight: UIImage.SymbolWeight, pointSize: CGFloat)] = [
+            ("stop.fill", .semibold, 14),
+            ("paperplane.fill", .regular, 20),
+            ("plus", .medium, 18),
+            ("chevron.left", .semibold, 16),
+            ("chevron.right", .semibold, 12),
+            ("checkmark", .semibold, 15),
+            ("sparkle", .medium, 15),
+            ("asterisk", .semibold, 15),
+            ("laptopcomputer", .regular, 16),
+            ("folder", .regular, 16),
+            ("house", .regular, 16),
+        ]
+        var out: [String: String] = [:]
+        for spec in specs {
+            let config = UIImage.SymbolConfiguration(pointSize: spec.pointSize, weight: spec.weight, scale: .medium)
+            guard let raw = UIImage(systemName: spec.name, withConfiguration: config) else { continue }
+            let img = raw.withTintColor(.black, renderingMode: .alwaysOriginal)
+            let side = ceil(max(img.size.width, img.size.height))
+            guard side > 0 else { continue }
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 3.0
+            fmt.opaque = false
+            let rendered = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: fmt).image { _ in
+                img.draw(at: CGPoint(x: (side - img.size.width) * 0.5, y: (side - img.size.height) * 0.5))
+            }
+            if let png = rendered.pngData() {
+                out[spec.name] = "data:image/png;base64," + png.base64EncodedString()
+            }
+        }
+        return out
+    }()
+
+    // MARK: Private WebKit Liquid Glass switch
 
     /// Enables `-apple-visual-effect: -apple-system-glass-material` inside WKWebView.
     private static func enableSystemAppearance(_ preferences: WKPreferences) {
@@ -830,8 +1822,17 @@ final class ChatWebHost {
 // MARK: - WebKit delegate bridge (breaks WKUserContentController retain cycle)
 
 @MainActor
-private final class Bridge: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, WKNavigationDelegate {
+private final class Bridge: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     weak var host: ChatWebHost?
+
+    func webView(_ webView: WKWebView, contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
+                 completionHandler: @escaping @MainActor (UIContextMenuConfiguration?) -> Void) {
+        guard let url = elementInfo.linkURL, let host else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(host.linkMenu(for: url))
+    }
     private var loading = Set<ObjectIdentifier>()
 
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
@@ -841,6 +1842,13 @@ private final class Bridge: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
         }
         switch url.host {
         case "app":
+            let rawPath = url.path(percentEncoded: true)
+            if rawPath.hasPrefix("/__api/") {
+                var apiPath = String(rawPath.dropFirst("/__api".count))
+                if let query = url.query(percentEncoded: true), !query.isEmpty { apiPath += "?" + query }
+                serveAPI(apiPath, url: url, task: task)
+                return
+            }
             guard let (data, mime) = host?.localAppResource(for: url) else {
                 Self.reply(task, url: url, status: 404, mime: "text/plain; charset=utf-8", data: Data("Not found".utf8))
                 return
@@ -859,19 +1867,35 @@ private final class Bridge: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
         case "api":
             var apiPath = url.path(percentEncoded: true)
             if let query = url.query(percentEncoded: true), !query.isEmpty { apiPath += "?" + query }
-            if let hit = ChatMediaCache.shared.cachedRemote(for: apiPath) {
-                Self.reply(task, url: url, status: 200, mime: hit.mime, data: hit.data,
-                           cacheControl: "private, max-age=86400, immutable")
-                return
-            }
-            fetchAPI(apiPath, url: url, task: task)
+            serveAPI(apiPath, url: url, task: task)
 
         default:
             task.didFailWithError(URLError(.unsupportedURL))
         }
     }
 
-    private func fetchAPI(_ apiPath: String, url: URL, task: any WKURLSchemeTask) {
+    private func serveAPI(_ apiPath: String, url: URL, task: any WKURLSchemeTask) {
+        if task.request.httpMethod?.uppercased() == "OPTIONS" {
+            Self.reply(task, url: url, status: 204, mime: "text/plain; charset=utf-8", data: Data())
+            return
+        }
+        if apiPath.hasPrefix("/v1/complete/") {
+            // The composer's / and @ menus: live answers, never cached.
+            fetchLive(apiPath, url: url, task: task)
+            return
+        }
+        let cacheControl = (apiPath.contains("/brain/") || apiPath.contains("/frames/"))
+            ? "private, max-age=3600"
+            : "private, max-age=86400, immutable"
+        if let hit = ChatMediaCache.shared.cachedRemote(for: apiPath) {
+            Self.reply(task, url: url, status: 200, mime: hit.mime, data: hit.data,
+                       cacheControl: cacheControl)
+            return
+        }
+        fetchAPI(apiPath, url: url, cacheControl: cacheControl, task: task)
+    }
+
+    private func fetchAPI(_ apiPath: String, url: URL, cacheControl: String, task: any WKURLSchemeTask) {
         let key = ObjectIdentifier(task as AnyObject)
         loading.insert(key)
         guard let api = host?.apiProvider?() else {
@@ -884,9 +1908,29 @@ private final class Bridge: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
             guard let self, self.loading.remove(key) != nil else { return }
             if let fetched {
                 Self.reply(task, url: url, status: 200, mime: fetched.mime, data: fetched.data,
-                           cacheControl: "private, max-age=86400, immutable")
+                           cacheControl: cacheControl)
             } else {
                 Self.reply(task, url: url, status: 404, mime: "text/plain; charset=utf-8", data: Data("Not found".utf8))
+            }
+        }
+    }
+
+    private func fetchLive(_ apiPath: String, url: URL, task: any WKURLSchemeTask) {
+        let key = ObjectIdentifier(task as AnyObject)
+        loading.insert(key)
+        guard let api = host?.apiProvider?() else {
+            _ = loading.remove(key)
+            Self.reply(task, url: url, status: 503, mime: "text/plain; charset=utf-8", data: Data("Unavailable".utf8))
+            return
+        }
+        Task { @MainActor [weak self] in
+            let data = try? await api.data(apiPath)
+            guard let self, self.loading.remove(key) != nil else { return }
+            if let data {
+                Self.reply(task, url: url, status: 200, mime: "application/json; charset=utf-8", data: data,
+                           cacheControl: "no-store")
+            } else {
+                Self.reply(task, url: url, status: 502, mime: "text/plain; charset=utf-8", data: Data("Failed".utf8))
             }
         }
     }
@@ -896,6 +1940,8 @@ private final class Bridge: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
         var headers: [String: String] = [
             "Content-Type": mime,
             "Content-Length": "\(data.count)",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
         ]
         if let cacheControl { headers["Cache-Control"] = cacheControl }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
@@ -917,30 +1963,160 @@ private final class Bridge: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
         host?.didFinishNavigation()
     }
 
-    /// Allow internal `swarm://` loads; open external `http(s)://` links in the system browser.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        host?.handleProcessTerminated()
+    }
+
+    /// Only allow our main-frame `swarm://app/index.html` load (including `?mode=artifact`),
+    /// allow sandboxed subframe loads (`about:srcdoc` / `about:blank` / `data:` for `<agent-embed>`),
+    /// and route external `http(s)://` links into the built-in browser.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else {
             decisionHandler(.cancel)
             return
         }
+        if action.targetFrame?.isMainFrame == false {
+            if url.scheme == "about" || url.scheme == "data" {
+                decisionHandler(.allow)
+                return
+            }
+            if url.scheme == "swarm", (url.host == "api" || url.host == "app"), action.navigationType != .linkActivated {
+                decisionHandler(.allow)
+                return
+            }
+            if url.scheme == "http" || url.scheme == "https", action.navigationType == .linkActivated {
+                if action.modifierFlags.contains(.command) || host?.onAction == nil {
+                    UIApplication.shared.open(url)
+                } else {
+                    host?.onAction?(.openLink(url: url))
+                }
+            }
+            decisionHandler(.cancel)
+            return
+        }
         if url.scheme == "swarm" {
-            decisionHandler(.allow)
+            let allowed = action.targetFrame?.isMainFrame == true
+                && action.navigationType != .linkActivated
+                && url.host == "app"
+                && url.path == "/index.html"
+            decisionHandler(allowed ? .allow : .cancel)
             return
         }
         if url.scheme == "http" || url.scheme == "https" {
-            UIApplication.shared.open(url)
+            // A link opens in the app (the pane, or full screen on iPhone); ⌘-click, the browser.
+            if action.modifierFlags.contains(.command) || host?.onAction == nil {
+                UIApplication.shared.open(url)
+            } else {
+                host?.onAction?(.openLink(url: url))
+            }
         }
         decisionHandler(.cancel)
     }
 }
 
+// MARK: - ArtifactWebHost
+
+/// Reusable WebKit host loading `swarm://app/index.html?mode=artifact` for Markdown artifacts
+/// (Mermaid, Carousel, Alerts, tables) and standalone HTML Generative UI with live theme sync.
+@MainActor
+final class ArtifactWebHost {
+    let inner: ChatWebHost
+
+    init() {
+        inner = ChatWebHost(initialURL: "swarm://app/index.html?mode=artifact", mode: "artifact")
+    }
+
+    var webView: SwarmWebView { inner.webView }
+
+    var apiProvider: (() -> API)? {
+        get { inner.apiProvider }
+        set { inner.apiProvider = newValue }
+    }
+
+    var onAction: ((WebAction) -> Void)? {
+        get { inner.onAction }
+        set { inner.onAction = newValue }
+    }
+
+    func setInsets(top: Double, bottom: Double) {
+        inner.topInset = top
+        inner.bottomInset = bottom
+    }
+
+    func setTheme(_ theme: String) {
+        inner.setTheme(theme)
+    }
+
+    func setArtifact(sessionId: String, artifact: ArtifactSummary, content: String?, theme: String) {
+        inner.setArtifact(sessionId: sessionId, artifact: artifact, content: content, theme: theme)
+    }
+}
+
+struct ArtifactWebView: View {
+    let host: ArtifactWebHost
+
+    var body: some View {
+        ChatWebView(host: host.inner)
+    }
+}
+
+// MARK: - BoardWebHost
+
+/// The Board pane's own web view (`index.html?mode=board`): the members tree and every post.
+@MainActor
+final class BoardWebHost {
+    let inner = ChatWebHost(initialURL: "swarm://app/index.html?mode=board", mode: "board")
+}
+
+/// The Overview's swarm map (`index.html?mode=board`, drawn as the map alone).
+@MainActor
+final class MapWebHost {
+    let inner: ChatWebHost = {
+        let host = ChatWebHost(initialURL: "swarm://app/index.html?mode=board", mode: "board")
+        host.boardView = "map"
+        return host
+    }()
+}
+
 // MARK: - SwiftUI host wrapper
 
-/// Per-mount container view that safely adopts a shared `WKWebView` without ever letting
-/// an outgoing SwiftUI `UIViewRepresentable` teardown yank the webView out of a newer screen.
+/// Per-mount container view that adopts a shared `WKWebView`. Two containers can be on screen with
+/// the same web view at once (Home and a chat cross-fading in the root of the detail stack, both on
+/// `nav.rootHost`). Only the last one SwiftUI created or updated owns it (`webView.owner`); the other
+/// leaves it alone. Letting both re-adopt it from `layoutSubviews` made each move re-lay out the
+/// other: the main thread spun forever and iOS killed the app whenever a chat was opened from Home.
 final class HostContainerView: UIView {
     weak var hostWebView: SwarmWebView?
+#if !targetEnvironment(macCatalyst)
+    private var lastLayoutSize: CGSize = .zero
+    private var lastSafeArea: UIEdgeInsets = .zero
+    private var keyboardBottomInset: CGFloat = 0
+
+    func setKeyboardBottomInset(_ inset: CGFloat, duration: Double, curveRaw: UInt) {
+        let clamped = max(0, inset)
+        guard abs(clamped - keyboardBottomInset) > 0.5 else { return }
+        keyboardBottomInset = clamped
+        guard let webView = hostWebView, webView.owner === self, webView.superview === self else { return }
+        let target = targetWebViewFrame
+        if duration > 0.01 {
+            let options = UIView.AnimationOptions(rawValue: (curveRaw << 16) | UIView.AnimationOptions.beginFromCurrentState.rawValue)
+            UIView.animate(withDuration: duration, delay: 0, options: options) {
+                webView.frame = target
+            }
+        } else {
+            webView.frame = target
+        }
+    }
+#endif
+
+    private var targetWebViewFrame: CGRect {
+#if !targetEnvironment(macCatalyst)
+        CGRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - keyboardBottomInset))
+#else
+        bounds
+#endif
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -951,36 +2127,68 @@ final class HostContainerView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func attach(_ webView: SwarmWebView) {
+    /// SwiftUI made or updated this container: it owns the web view from now on.
+    func claim(_ webView: SwarmWebView) {
         hostWebView = webView
-        guard window != nil else { return }
-        if webView.superview !== self {
-            webView.removeFromSuperview()
-            webView.translatesAutoresizingMaskIntoConstraints = true
-            webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            webView.frame = bounds
-            addSubview(webView)
-        } else if webView.frame != bounds {
-            webView.frame = bounds
+        webView.owner = self
+        adopt()
+    }
+
+    /// Lets go of the web view; a container still showing it takes it back on its next layout.
+    func release() {
+        if hostWebView?.owner === self { hostWebView?.owner = nil }
+        hostWebView = nil
+    }
+
+    private func adopt(notifyIfChanged: Bool = false) {
+        guard window != nil, let webView = hostWebView else { return }
+        if webView.owner == nil { webView.owner = self }
+        guard webView.owner === self else { return }
+        var adopted = false
+        let target = targetWebViewFrame
+        // Layout often runs inside someone else's animation (a navigation push, the keyboard, a
+        // SwiftUI transaction). The page must not ride it from its last container's frame: only
+        // `setKeyboardBottomInset` animates the web view.
+        UIView.performWithoutAnimation {
+            if webView.superview !== self {
+                webView.removeFromSuperview()
+                webView.translatesAutoresizingMaskIntoConstraints = true
+                webView.autoresizingMask = []
+                webView.frame = target
+                addSubview(webView)
+                adopted = true
+            } else if webView.frame != target {
+                webView.frame = target
+            }
         }
+#if !targetEnvironment(macCatalyst)
+        let sizeChanged = bounds.size != lastLayoutSize
+        let safeChanged = safeAreaInsets != lastSafeArea
+        if adopted || sizeChanged || safeChanged {
+            lastLayoutSize = bounds.size
+            lastSafeArea = safeAreaInsets
+            if notifyIfChanged || adopted {
+                webView.onLayoutChange?()
+            }
+        }
+#else
+        _ = (adopted, notifyIfChanged)
+#endif
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil, let webView = hostWebView {
-            attach(webView)
-        }
+        adopt(notifyIfChanged: true)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if window != nil, let webView = hostWebView {
-            if webView.superview !== self {
-                attach(webView)
-            } else if webView.frame != bounds {
-                webView.frame = bounds
-            }
-        }
+        adopt(notifyIfChanged: true)
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        adopt(notifyIfChanged: true)
     }
 }
 
@@ -989,16 +2197,16 @@ struct ChatWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> HostContainerView {
         let container = HostContainerView()
-        container.attach(host.webView)
+        container.claim(host.webView)
         return container
     }
 
     func updateUIView(_ uiView: HostContainerView, context: Context) {
-        uiView.attach(host.webView)
+        if uiView.hostWebView !== host.webView || host.webView.owner == nil { uiView.claim(host.webView) }
     }
 
     static func dismantleUIView(_ uiView: HostContainerView, coordinator: ()) {
         // Never remove `host.webView` if a newer container has already adopted it.
-        uiView.hostWebView = nil
+        uiView.release()
     }
 }

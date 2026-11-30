@@ -1,38 +1,117 @@
 import SwiftUI
 import UIKit
 
-/// iOS system colors throughout; the only added color is one flat line color per agent, in the spirit of a transit map.
+/// The Mac's NSApplication, reached through the runtime since Catalyst has no AppKit import; nil on iOS.
+enum MacApp {
+    static var shared: NSObject? {
+        (NSClassFromString("NSApplication") as? NSObject.Type)?.value(forKey: "sharedApplication") as? NSObject
+    }
+}
+
+/// iOS system colors throughout; the only added colors are the icons' own (`IconPalette`).
 extension Color {
     static let paper = Color(.systemBackground)
+    /// Invisible on any surface but drawn, so the Mac counts it as part of a control (see `hitArea`).
+    static let hitFill = Color.paper.opacity(0.02)
     static let bubble = Color(.secondarySystemBackground)
-    static let card = Color(.systemBackground)
     static let line = Color(.separator)
     static let ink2 = Color(.secondaryLabel)
     static let accentSoft = Color.accentColor.opacity(0.14)
 
-    private static let lines: [Color] = [
-        Color(red: 0.90, green: 0.20, blue: 0.16), Color(red: 0.00, green: 0.60, blue: 0.83), Color(red: 0.98, green: 0.72, blue: 0.00),
-        Color(red: 0.17, green: 0.63, blue: 0.35), Color(red: 0.56, green: 0.37, blue: 0.64), Color(red: 0.93, green: 0.49, blue: 0.06),
-        Color(red: 0.93, green: 0.44, blue: 0.65), Color(red: 0.00, green: 0.66, blue: 0.62),
-    ]
+    /// Syntax colors for native code blocks, the same values as the page's `--tok-*` (Xcode's
+    /// light and dark themes).
+    static let tokKeyword = tok(light: 0x9B2393, dark: 0xFC5FA3)
+    static let tokString = tok(light: 0xC41A16, dark: 0xFC6A5D)
+    static let tokNumber = tok(light: 0x1C00CF, dark: 0xD0BF69)
+    static let tokComment = tok(light: 0x5D6C79, dark: 0x7F8C98)
+    static let tokFunction = tok(light: 0x326D74, dark: 0x67B7A4)
+    static let tokType = tok(light: 0x0B4F79, dark: 0x5DD8FF)
+    static let tokAdded = tok(light: 0x1A7F37, dark: 0x56D364)
+    static let tokRemoved = tok(light: 0xCF222E, dark: 0xFF7B72)
 
-    private static let lineHex: [String] = [
-        "#E63329", "#0099D4", "#FAB800", "#2BA159",
-        "#8F5EA3", "#ED7D0F", "#ED70A6", "#00A89E",
-    ]
+    private static func tok(light: Int, dark: Int) -> Color {
+        Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(rgb: dark) : UIColor(rgb: light) })
+    }
+}
 
-    private static func metroIndex(_ name: String) -> Int {
-        Int(name.unicodeScalars.reduce(UInt32(7)) { ($0 &* 31) &+ $1.value } % UInt32(lines.count))
+private extension UIColor {
+    convenience init(rgb: Int) {
+        self.init(red: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                  blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+    }
+}
+
+/// Design tokens, the native twin of `Web/tokens.css` (same names, same values: change both).
+/// Never write a literal radius or animation in a view: `scripts/design-lint.js` fails on one.
+/// The rules for using them are in DESIGN.md.
+///
+/// Corner radii. A shape inside another, inset by d, takes the outer radius minus d (22 card,
+/// 12 inset, 10 tile), so nested corners stay concentric.
+enum Corner {
+    /// Cards that span a column: the Overview's cards, sheets' cards, the reel (`--r-card`). A 32 pt
+    /// round control centred 22 pt from a card's edges is concentric with its corner.
+    static let card: CGFloat = 22
+    /// Blocks in a reply: code, tables, images (`--r-block`).
+    static let block: CGFloat = 12
+    /// Controls and thumbnails inside a card, 12 pt in from its edge (`--r-tile`).
+    static let tile: CGFloat = 10
+    /// List rows and small frames (`--r-row`).
+    static let row: CGFloat = 8
+    /// Tiny marks and icons beside text (`--r-mark`).
+    static let mark: CGFloat = 4
+
+    /// An app-style icon square of side `size` (plugin icons, Settings' colored squares).
+    static func icon(_ size: CGFloat) -> CGFloat { size * 0.25 }
+
+    /// The screen's own corner radius (0 on the Mac and when the system does not say), for shapes
+    /// that sit in or slide off a screen corner.
+    @MainActor static let screen: CGFloat = {
+#if targetEnvironment(macCatalyst)
+        return 0
+#else
+        let key = ["_display", "Corner", "Radius"].joined()
+        guard UIScreen.main.responds(to: NSSelectorFromString(key)) else { return 0 }
+        return (UIScreen.main.value(forKey: key) as? CGFloat) ?? 0
+#endif
+    }()
+}
+
+/// Animation curves (`--t-quick`, `--t-standard`, `--t-slow` on the pages). Animate only a real
+/// change of state or position, and never fade something in unless the fade hides a flicker.
+enum Motion {
+    /// Small fades and toggles: a step opening, a tick appearing.
+    static let quick = Animation.easeOut(duration: 0.15)
+    /// A control or row changing state, a swipe settling.
+    static let standard = Animation.snappy(duration: 0.2)
+    /// Panes, drawers and figures that roll (counts, quotas).
+    static let slow = Animation.snappy(duration: 0.3)
+    /// A state mark popping when its state changes.
+    static let pop = Animation.spring(response: 0.35, dampingFraction: 0.62)
+}
+
+/// Spacing that has to line up across screens.
+enum Space {
+    /// Side margin of the conversation and the Overview on the phone, in line with the toolbar's
+    /// round buttons (`--pad-x`).
+    static let side: CGFloat = 16
+}
+
+extension View {
+    /// Liquid Glass surface for a custom control drawn as a circle or capsule (top-bar buttons,
+    /// capsule menus). It draws `hitFill` under the glass: on the Mac only drawn pixels take a
+    /// click, so a clear label under glass answered on its glyph or text alone and `contentShape`
+    /// did not help.
+    func glassControl<S: Shape>(_ shape: S) -> some View {
+        background(Color.hitFill, in: shape)
+            .glassEffect(.regular.interactive(), in: shape)
+            .contentShape(shape)
     }
 
-    /// The line color of an agent, stable for its name.
-    static func metro(_ name: String) -> Color {
-        lines[metroIndex(name)]
-    }
-
-    /// CSS hex string matching `metro(_:)`, for the WebView chat surface.
-    static func metroHex(_ name: String) -> String {
-        lineHex[metroIndex(name)]
+    /// The whole `shape` takes clicks and taps, also on the Mac where a clear area does not:
+    /// `contentShape` plus a fill too faint to see. Use it instead of `contentShape` alone on a
+    /// control whose label leaves gaps around its text or icon.
+    func hitArea<S: Shape>(_ shape: S) -> some View {
+        background(Color.hitFill, in: shape).contentShape(shape)
     }
 }
 
@@ -44,14 +123,8 @@ struct QuietMenu: ViewModifier {
     }
 }
 
-/// The swarm mark: a honeycomb.
-struct SwarmMark: View {
-    var size: CGFloat = 22
-    var body: some View { Sym("hive", size: size) }
-}
-
-/// An icon from the bundled Material Symbols set (Assets.xcassets/Symbols), by its Material name.
-/// Antigravity names each tool step's icon this way, so the transcript shows the same glyphs.
+/// An icon from the bundled Material Symbols font (Web/fonts), by its Material name. Antigravity names
+/// each tool step's icon this way, so the transcript shows the same glyphs. Unknown names draw `build`.
 struct Sym: View {
     let name: String
     var size: CGFloat = 20
@@ -62,87 +135,36 @@ struct Sym: View {
     }
 
     var body: some View {
-        Image(Self.asset(name))
-            .renderingMode(.template)
-            .resizable()
-            .scaledToFit()
+        Text(Self.glyph(name))
+            .font(.custom(IconFont.name, fixedSize: size))
+            .lineLimit(1)
+            .fixedSize()
             .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
 
-    @MainActor private static var known: [String: String] = [:]
-
-    @MainActor static func asset(_ name: String) -> String {
-        if let hit = known[name] { return hit }
-        let path = "Symbols/\(name)"
-        let found = UIImage(named: path) != nil ? path : "Symbols/build"
-        known[name] = found
-        return found
+    static func glyph(_ name: String) -> String {
+        IconIndex.shared.known.contains(name) ? name : "build"
     }
 }
 
-/// What a conversation or an agent is doing, as one small station glyph.
-struct StateGlyph: View {
-    enum Kind { case working, asking, idle, stopped }
-    let kind: Kind
-    var color: Color = .secondary
-
-    var body: some View {
-        Group {
-            switch kind {
-            case .working:
-                ProgressView().controlSize(.small).tint(color)
-            case .asking:
-                Circle().fill(Color.orange).frame(width: 12, height: 12)
-            case .idle:
-                Circle().strokeBorder(color, lineWidth: 3).frame(width: 14, height: 14)
-            case .stopped:
-                Circle().strokeBorder(Color(.tertiaryLabel), lineWidth: 3).frame(width: 14, height: 14)
-            }
-        }
-        .frame(width: 20, height: 20)
-    }
-
-    init(_ kind: Kind) { self.kind = kind }
-
-    init(member state: String, name: String) {
-        color = Color.metro(name)
-        switch state {
-        case "working": kind = .working
-        case "asking": kind = .asking
-        case "waiting": kind = .idle
-        default: kind = .stopped
-        }
-    }
-
-    init(session s: SessionSummary) {
-        kind = s.waitingOnYou ? .asking : (s.working ? .working : .idle)
-        color = Color(.tertiaryLabel)
-    }
-}
-
-/// A button icon in the top bar.
+/// A button icon in the top bar. Native SF Symbol `Image`: the system toolbar draws an image-only
+/// button on a round Liquid Glass platter on iOS and at native toolbar metrics on Mac Catalyst.
 struct RoundIcon: View {
     let symbol: String
     var body: some View {
-#if targetEnvironment(macCatalyst)
-        // The Mac toolbar takes only the image out of a label, at its own size, and drops the
-        // frame: hand it an image already drawn at the size of the system's toolbar icons.
-        Image(uiImage: Sym.image(symbol, size: 18))
-#else
-        Sym(symbol, size: 22).frame(width: 30, height: 30)
+        // One frame for every glyph: the bar sizes its glass platter from the label, and a wide
+        // glyph (the two bubbles) otherwise gets an oblong platter next to round ones.
+        Image(systemName: symbol)
+            .scaleEffect(symbol == RoundIcon.chats ? 0.84 : 1)
+#if !targetEnvironment(macCatalyst)
+            .frame(width: 24, height: 24)
 #endif
     }
-}
 
-extension Sym {
-    /// A Material symbol drawn at a fixed point size, for places that ignore SwiftUI sizing.
-    @MainActor static func image(_ name: String, size: CGFloat) -> UIImage {
-        guard let source = UIImage(named: asset(name)) else { return UIImage() }
-        let box = CGSize(width: size, height: size)
-        return UIGraphicsImageRenderer(size: box).image { _ in source.draw(in: CGRect(origin: .zero, size: box)) }
-            .withRenderingMode(.alwaysTemplate)
-    }
+    /// The drawer button's chat list glyph. Two bubbles side by side read larger than the other
+    /// toolbar glyphs at the same point size, so it is drawn a little smaller to match them.
+    static let chats = "bubble.left.and.bubble.right"
 }
 
 extension View {
@@ -154,32 +176,6 @@ extension View {
         self
 #endif
     }
-}
-
-/// A close button for sheets without a bar of their own: on the Mac a sheet cannot be swiped away.
-private struct SheetClose: ViewModifier {
-    @Environment(\.dismiss) private var dismiss
-
-    func body(content: Content) -> some View {
-#if targetEnvironment(macCatalyst)
-        content.overlay(alignment: .topTrailing) {
-            Button { dismiss() } label: {
-                Sym("close", size: 18).foregroundStyle(Color.ink2)
-                    .frame(width: 30, height: 30).background(Color.bubble, in: .circle)
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("Close")
-            .padding(14)
-        }
-#else
-        content
-#endif
-    }
-}
-
-extension View {
-    func sheetClose() -> some View { modifier(SheetClose()) }
 }
 
 extension Font {
@@ -203,29 +199,4 @@ func ui(_ size: CGFloat) -> CGFloat {
 #endif
 }
 
-/// A light band that sweeps across text while the step it names is running.
-struct Shimmer: ViewModifier {
-    @State private var phase: CGFloat = -0.4
 
-    func body(content: Content) -> some View {
-        content
-            .overlay {
-                GeometryReader { g in
-                    LinearGradient(colors: [.clear, Color.primary.opacity(0.85), .clear], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: max(40, g.size.width * 0.35))
-                        .offset(x: phase * g.size.width)
-                }
-                .mask(content)
-                .allowsHitTesting(false)
-            }
-            .onAppear {
-                withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) { phase = 1.1 }
-            }
-    }
-}
-
-extension View {
-    func shimmer(_ on: Bool) -> some View {
-        Group { if on { modifier(Shimmer()) } else { self } }
-    }
-}

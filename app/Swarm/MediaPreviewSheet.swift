@@ -22,12 +22,35 @@ struct MediaPreviewSheet: View {
 
     private var currentTitle: String {
         guard urls.indices.contains(index) else { return "Image" }
+        if urls.count > 1 { return "\(index + 1) / \(urls.count)" }
         let raw = urls[index]
-        if raw.hasPrefix("data:") { return urls.count > 1 ? "\(index + 1) / \(urls.count)" : "Image" }
+        if raw.hasPrefix("data:") { return "Image" }
+        if raw.hasPrefix("swarm://draft/") {
+            let id = String(raw.dropFirst("swarm://draft/".count))
+            if let name = ChatMediaCache.shared.draft(id)?.name, !name.isEmpty {
+                return name
+            }
+            return "Image"
+        }
         let clean = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
         let name = (clean as NSString).lastPathComponent
-        if urls.count > 1 { return "\(index + 1) / \(urls.count)" }
         return name.isEmpty ? "Image" : name
+    }
+
+    private var showsNavArrows: Bool {
+#if targetEnvironment(macCatalyst)
+        true
+#else
+        UIDevice.current.userInterfaceIdiom == .pad
+#endif
+    }
+
+    private var arrowSize: CGFloat {
+#if targetEnvironment(macCatalyst)
+        36
+#else
+        44
+#endif
     }
 
     var body: some View {
@@ -35,7 +58,7 @@ struct MediaPreviewSheet: View {
             ZStack {
                 Color.paper.ignoresSafeArea()
                 if urls.isEmpty {
-                    ContentUnavailableView("Couldn't load image", image: Sym.asset("image"))
+                    ContentUnavailableView("Couldn't load image", systemImage: "photo")
                 } else {
                     TabView(selection: $index) {
                         ForEach(Array(urls.enumerated()), id: \.offset) { i, url in
@@ -43,7 +66,7 @@ struct MediaPreviewSheet: View {
                                 if let img = images[i] {
                                     ZoomableImageView(image: img)
                                 } else if failed.contains(i) {
-                                    ContentUnavailableView("Couldn't load image", image: Sym.asset("image"))
+                                    ContentUnavailableView("Couldn't load image", systemImage: "photo")
                                 } else {
                                     ProgressView()
                                 }
@@ -55,22 +78,20 @@ struct MediaPreviewSheet: View {
                     .tabViewStyle(.page(indexDisplayMode: urls.count > 1 ? .automatic : .never))
                 }
 
-#if targetEnvironment(macCatalyst)
-                if urls.count > 1 {
+                if showsNavArrows, urls.count > 1 {
                     HStack {
                         if index > 0 {
-                            navArrow("arrow_back") { withAnimation { index -= 1 } }
+                            navArrow("chevron.left") { withAnimation { index -= 1 } }
                                 .accessibilityLabel("Previous image")
                         }
                         Spacer()
                         if index + 1 < urls.count {
-                            navArrow("chevron_right") { withAnimation { index += 1 } }
+                            navArrow("chevron.right") { withAnimation { index += 1 } }
                                 .accessibilityLabel("Next image")
                         }
                     }
                     .padding(.horizontal, 16)
                 }
-#endif
             }
             .navigationTitle(currentTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -79,14 +100,16 @@ struct MediaPreviewSheet: View {
                     ToolbarItem(placement: .topBarLeading) {
                         HStack(spacing: 12) {
                             Button { copy(img) } label: {
-                                RoundIcon(symbol: copied ? "check" : "content_copy")
+                                RoundIcon(symbol: copied ? "checkmark" : "doc.on.doc")
                             }
+                            .buttonBorderShape(.circle)
                             .keyboardShortcut("c", modifiers: .command)
                             .accessibilityLabel("Copy image")
 
                             ShareLink(item: Image(uiImage: img), preview: SharePreview(currentTitle, image: Image(uiImage: img))) {
-                                RoundIcon(symbol: "open_in_new")
+                                RoundIcon(symbol: "square.and.arrow.up")
                             }
+                            .buttonBorderShape(.circle)
                             .accessibilityLabel("Share image")
                         }
                     }
@@ -108,17 +131,19 @@ struct MediaPreviewSheet: View {
         }
     }
 
-#if targetEnvironment(macCatalyst)
     private func navArrow(_ symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Sym(symbol, size: 18)
+            Image(systemName: symbol)
+                .font(.system(size: showsNavArrows && arrowSize > 36 ? 17 : 15, weight: .semibold))
                 .foregroundStyle(.primary)
-                .frame(width: 36, height: 36)
-                .glassEffect(.regular, in: .circle)
+                .frame(width: arrowSize, height: arrowSize)
+                .glassControl(.circle)
         }
         .buttonStyle(.plain)
-    }
+#if !targetEnvironment(macCatalyst)
+        .hoverEffect(.highlight)
 #endif
+    }
 
     private func copy(_ image: UIImage) {
         UIPasteboard.general.image = image

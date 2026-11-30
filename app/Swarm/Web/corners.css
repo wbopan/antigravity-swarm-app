@@ -1,0 +1,50 @@
+/* Continuous corners: every rounded rectangle uses the UIKit curve instead of a circular arc.
+   corners.js defines the variables: --sq-<r> clips the element to the shape (a mask, so outer
+   box-shadows are clipped too), --sqb-<color>-<r> draws a border along it (border-image, so the
+   element keeps its border width for layout; the border's color is the variable's).
+   Keep each <r> equal to the element's border-radius. Left out on purpose: capsules and circles
+   (999px, 50%; a capsule is the same either way), radii under 8px, controls shorter than about
+   three times their radius (pills, chips, switches), glass elements (the system material draws
+   its own corners) and floating menus with drop shadows (the mask would clip the shadow). */
+
+/* Chat: your messages */
+.user-text { -webkit-mask-box-image: var(--sq-20); }
+.user-media-grid, .user-media-grid.count-1 .user-media-tile { -webkit-mask-box-image: var(--sq-16); }
+.user-file-chip { -webkit-mask-box-image: var(--sq-10); }
+
+/* Chat: replies */
+.md img, .agent-embed, .artifact-image { -webkit-mask-box-image: var(--sq-12); }
+.md-code, .md-table-wrap, .md-mermaid, .agent-embed-error {
+  -webkit-mask-box-image: var(--sq-12);
+  border-image: var(--sqb-line-12);
+}
+.md-carousel, .artifact-card { -webkit-mask-box-image: var(--sq-12); border-image: var(--sqb-line-12); }
+.bpanel { -webkit-mask-box-image: var(--sq-22); border-image: var(--sqb-line-22); }
+.bm-frame { -webkit-mask-box-image: var(--sq-10); border-image: var(--sqb-line-10); }
+.md-alert { -webkit-mask-box-image: var(--sq-10); }
+.step-row { -webkit-mask-box-image: var(--sq-8); }
+.home-active-row { -webkit-mask-box-image: var(--sq-12); }
+
+/* Questions */
+.question-card { -webkit-mask-box-image: var(--sq-22); border-image: var(--sqb-line-22); }
+.question-card.live { border-image: var(--sqb-warn-22); -webkit-mask-box-image-outset: 3px; }
+.question-opt { -webkit-mask-box-image: var(--sq-10); }
+.question-opt[aria-pressed="true"] { border-image: var(--sqb-accent-10); }
+.question-other { -webkit-mask-box-image: var(--sq-10); border-image: var(--sqb-line-10); }
+.question-other:focus { border-image: var(--sqb-accent-10); }
+.question-btn { -webkit-mask-box-image: var(--sq-10); }
+
+/* Progress: the checklist and the live area share one outline when joined */
+.live-area { -webkit-mask-box-image: var(--sq-10); }
+.live-area.paned { -webkit-mask-box-image: none; }
+.checklist { -webkit-mask-box-image: var(--sq-22); border-image: var(--sqb-line-22); }
+.checklist.joined { -webkit-mask-box-image: var(--sq-22-t); border-image: var(--sqb-line-22-t); }
+.live-area.paned::before { -webkit-mask-box-image: var(--sq-22); border-image: var(--sqb-line-22); }
+.live-area.paned.joined::before { -webkit-mask-box-image: var(--sq-22-b); border-image: var(--sqb-line-22-b); }
+
+/* Composer: queued messages, attachments, menus' rows, the drop target */
+.pending-quote { -webkit-mask-box-image: var(--sq-9); }
+.pending-media-tile, .pending-media-more, .pending-file-chip { -webkit-mask-box-image: var(--sq-8); }
+.att-thumb, .att-file { -webkit-mask-box-image: var(--sq-12); }
+.complete-item, .pop-item { -webkit-mask-box-image: var(--sq-9); }
+.drop-ring { -webkit-mask-box-image: var(--sq-22); border-image: var(--sqb-accent-22-w2); }

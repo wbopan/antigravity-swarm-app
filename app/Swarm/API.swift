@@ -12,19 +12,40 @@ enum APIError: LocalizedError {
     }
 }
 
-/// swarmd on the Mac that runs Antigravity CLI. The address and token can be changed in Settings.
+/// The runner on the user's Mac. Its address and token come from Settings, else from the build
+/// (SWARM_DEFAULT_BASE / SWARM_DEFAULT_TOKEN in Config/Local.xcconfig), else the runner's default port here.
 @MainActor
 struct API {
-    static var defaultBase: String {
-        let s = (Bundle.main.object(forInfoDictionaryKey: "SwarmDefaultBase") as? String) ?? ""
-        return s.isEmpty ? "http://127.0.0.1:41120" : s
+    nonisolated static var defaultBase: String {
+        let built = (Bundle.main.object(forInfoDictionaryKey: "SwarmDefaultBase") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return built.isEmpty ? "http://127.0.0.1:41120" : built
     }
-    static var defaultToken: String {
+    nonisolated static var defaultToken: String {
         (Bundle.main.object(forInfoDictionaryKey: "SwarmDefaultToken") as? String) ?? ""
+    }
+
+    nonisolated static var configuredBase: String {
+        let saved = UserDefaults.standard.string(forKey: "base")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (saved?.isEmpty == false ? saved! : defaultBase)
+    }
+
+    nonisolated static var configuredToken: String {
+        let saved = UserDefaults.standard.string(forKey: "token")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (saved?.isEmpty == false ? saved! : defaultToken)
     }
 
     var base: String
     var token: String
+
+    /// Dedicated session for stateless background notification actions (Reply / Mark Read / Presence).
+    nonisolated private static let backgroundSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 30
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
 
     /// Dedicated session for REST calls (GET/POST), isolated from the long-lived SSE stream
     /// so SSE traffic never head-of-line blocks message sends or session loads on the same HTTP/2 connection.
@@ -64,7 +85,10 @@ struct API {
         return try makeDecoder().decode(type, from: data)
     }
 
-    private func request(_ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 60) throws -> URLRequest {
+    /// Every request to the runner is built here: the app's own calls, and the stateless ones a
+    /// notification action makes in the background with the saved address and token.
+    nonisolated static func makeRequest(base: String, token: String, _ path: String, method: String = "GET",
+                                        body: Data? = nil, timeout: TimeInterval) throws -> URLRequest {
         let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
         guard let url = URL(string: trimmed + path) else { throw APIError.badURL }
         var req = URLRequest(url: url, timeoutInterval: timeout)
@@ -79,7 +103,11 @@ struct API {
         return req
     }
 
-    private func check(_ data: Data, _ response: URLResponse) throws {
+    private func request(_ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 60) throws -> URLRequest {
+        try Self.makeRequest(base: base, token: token, path, method: method, body: body, timeout: timeout)
+    }
+
+    nonisolated private static func check(_ data: Data, _ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse else { return }
         guard (200..<300).contains(http.statusCode) else {
             var text = ""
@@ -94,21 +122,33 @@ struct API {
 
     func get<T: Decodable & Sendable>(_ path: String, as: T.Type = T.self, timeout: TimeInterval = 60) async throws -> T {
         let (data, response) = try await Self.restSession.data(for: request(path, timeout: timeout))
-        try check(data, response)
+        try Self.check(data, response)
         return try await Self.decode(T.self, from: data)
     }
 
     func data(_ path: String, timeout: TimeInterval = 60) async throws -> Data {
         let (data, response) = try await Self.restSession.data(for: request(path, timeout: timeout))
-        try check(data, response)
+        try Self.check(data, response)
         return data
     }
 
     @discardableResult
     func post(_ path: String, _ body: [String: Any] = [:], timeout: TimeInterval = 60) async throws -> Data {
         let payload = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await Self.restSession.data(for: request(path, method: "POST", body: payload, timeout: timeout))
-        try check(data, response)
+        return try await postRaw(path, body: payload, timeout: timeout)
+    }
+
+    @discardableResult
+    func postRaw(_ path: String, body: Data, timeout: TimeInterval = 60) async throws -> Data {
+        let (data, response) = try await Self.restSession.data(for: request(path, method: "POST", body: body, timeout: timeout))
+        try Self.check(data, response)
+        return data
+    }
+
+    @discardableResult
+    func delete(_ path: String, timeout: TimeInterval = 30) async throws -> Data {
+        let (data, response) = try await Self.restSession.data(for: request(path, method: "DELETE", timeout: timeout))
+        try Self.check(data, response)
         return data
     }
 
@@ -151,9 +191,11 @@ struct API {
         return try await get("/v1/sessions/\(session)/items/\(id)", as: R.self).item
     }
 
-    func create(text: String, cwd: String?, model: String?, swarm: Bool, attachments: [Attachment]) async throws -> SessionSummary {
+    /// `mode`: "chat" or "claude" (a Claude Code conversation).
+    func create(text: String, cwd: String?, model: String?, mode: String, attachments: [Attachment]) async throws -> SessionSummary {
         struct R: Decodable, Sendable { var session: SessionSummary }
-        var body: [String: Any] = ["text": text, "swarm": swarm]
+        var body: [String: Any] = ["text": text]
+        if mode == "claude" { body["engine"] = "claude" }
         if let cwd { body["cwd"] = cwd }
         if let model { body["model"] = model }
         if !attachments.isEmpty { body["attachments"] = Self.encode(attachments) }
@@ -161,7 +203,7 @@ struct API {
         return try await Self.decode(R.self, from: data).session
     }
 
-    /// Returns the message as swarmd holds it: queued behind the running turn, or handed to the agent.
+    /// Returns the message as the runner holds it: queued behind the running turn, or handed to the agent.
     /// `invert`: the other of steer and queue than the Message While Working setting (⌘⏎).
     func send(_ id: String, text: String, attachments: [Attachment], invert: Bool = false) async throws -> Item? {
         struct R: Decodable, Sendable { var item: Item? }
@@ -188,8 +230,124 @@ struct API {
         try await post("/v1/sections", ["rename": old, "to": new])
     }
 
-    func answer(_ requestID: String, option: String) async throws {
-        try await post("/v1/requests/\(requestID)", ["option": option])
+    func answer(_ requestID: String, payload: Data) async throws {
+        try await postRaw("/v1/requests/\(requestID)", body: payload)
+    }
+
+    func markRead(_ sessionID: String, deviceID: String? = nil) async throws {
+        var body: [String: Any] = [:]
+        if let deviceID, !deviceID.isEmpty { body["device_id"] = deviceID }
+        try await post("/v1/sessions/\(sessionID)/read", body, timeout: 20)
+    }
+
+    func updatePresence(deviceID: String, activeSession: String?, active: Bool) async throws {
+        var body: [String: Any] = [
+            "device_id": deviceID,
+            "active": active,
+        ]
+        body["active_session"] = activeSession ?? NSNull()
+        try await post("/v1/presence", body, timeout: 15)
+    }
+
+    // MARK: Stateless background HTTP (for lock-screen / background notification actions)
+
+    nonisolated private static func backgroundRequest(
+        _ path: String,
+        method: String = "GET",
+        body: Data? = nil,
+        timeout: TimeInterval = 25
+    ) throws -> URLRequest {
+        try makeRequest(base: configuredBase, token: configuredToken, path, method: method, body: body, timeout: timeout)
+    }
+
+    nonisolated private static func postBackground(_ path: String, _ body: [String: Any], timeout: TimeInterval = 25) async throws {
+        let payload = try JSONSerialization.data(withJSONObject: body)
+        let req = try backgroundRequest(path, method: "POST", body: payload, timeout: timeout)
+        let (data, response) = try await backgroundSession.data(for: req)
+        try check(data, response)
+    }
+
+    nonisolated static func sendBackgroundMessage(_ sessionID: String, text: String) async throws {
+        try await postBackground("/v1/sessions/\(sessionID)/messages", ["text": text], timeout: 25)
+    }
+
+    nonisolated static func markBackgroundRead(_ sessionID: String, deviceID: String? = nil) async throws {
+        var body: [String: Any] = [:]
+        if let deviceID, !deviceID.isEmpty { body["device_id"] = deviceID }
+        try await postBackground("/v1/sessions/\(sessionID)/read", body, timeout: 15)
+    }
+
+    nonisolated static func updateBackgroundPresence(deviceID: String, activeSession: String?, active: Bool) async throws {
+        var body: [String: Any] = [
+            "device_id": deviceID,
+            "active": active,
+        ]
+        body["active_session"] = activeSession ?? NSNull()
+        try await postBackground("/v1/presence", body, timeout: 12)
+    }
+
+    /// Submits a free-text notification reply to a pending `ask_question` / elicitation request.
+    /// Fetches the current question schema when available to target the exact `other` / `key` field.
+    nonisolated static func answerBackgroundQuestion(
+        _ requestID: String,
+        sessionID: String?,
+        text: String,
+        answerKey: String? = nil
+    ) async throws {
+        var body: [String: Any]
+        if let answerKey, !answerKey.isEmpty {
+            body = ["answers": [answerKey: text]]
+        } else if let sessionID, !sessionID.isEmpty,
+                  let question = await fetchBackgroundQuestion(sessionID: sessionID),
+                  question.id == requestID {
+            body = buildQuestionPayload(question: question, text: text)
+        } else {
+            body = ["answers": ["q1_other": text, "q1": text]]
+        }
+        try await postBackground("/v1/requests/\(requestID)", body, timeout: 20)
+    }
+
+    nonisolated private static func fetchBackgroundQuestion(sessionID: String) async -> Question? {
+        guard let req = try? backgroundRequest(
+            "/v1/sessions/\(sessionID)?slim=1&limit=1&include_swarm=0",
+            method: "GET",
+            timeout: 8
+        ) else { return nil }
+        guard let (data, response) = try? await backgroundSession.data(for: req),
+              (try? check(data, response)) != nil,
+              let decoded = try? makeDecoder().decode(DetailResponse.self, from: data) else {
+            return nil
+        }
+        return decoded.detail.state.question
+    }
+
+    nonisolated private static func buildQuestionPayload(question: Question, text: String) -> [String: Any] {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let qs = question.questions, let first = qs.first {
+            if let matched = first.options.first(where: {
+                ($0.id?.lowercased() == lower) || ($0.name?.lowercased() == lower)
+            }), let value = matched.id ?? matched.name {
+                let answerValue: Any = (first.multi == true) ? [value] : value
+                return ["answers": [first.key: answerValue]]
+            }
+            if let other = first.other, !other.isEmpty {
+                return ["answers": [other: text]]
+            }
+            return ["answers": [first.key: text]]
+        }
+        if !question.options.isEmpty {
+            if let matched = question.options.first(where: {
+                ($0.id?.lowercased() == lower) || ($0.name?.lowercased() == lower)
+            }), let value = matched.id ?? matched.name {
+                return ["option": value]
+            }
+            return ["option": text]
+        }
+        return ["answers": ["q1_other": text, "q1": text]]
+    }
+
+    func turn(_ id: String, step: Int) async throws -> TurnStats {
+        try await get("/v1/sessions/\(id)/turn?step=\(step)", timeout: 90)
     }
 
     func info(_ id: String) async throws -> SessionInfo { try await get("/v1/sessions/\(id)/info", timeout: 200) }
@@ -203,18 +361,45 @@ struct API {
         return try await Self.decode(AgyConfig.self, from: data)
     }
 
-    func setPlugin(_ name: String, enabled: Bool) async throws -> AgyConfig {
-        let path = "/v1/plugins/" + (name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name)
-        let data = try await post(path, ["enabled": enabled], timeout: 60)
-        return try await Self.decode(AgyConfig.self, from: data)
+    private static func encodeRelPath(_ relPath: String) -> String {
+        relPath
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
+            .joined(separator: "/")
+    }
+
+    func artifacts(_ sessionID: String) async throws -> [ArtifactSummary] {
+        try await get("/v1/sessions/\(sessionID)/artifacts", as: ArtifactListResponse.self).artifacts
+    }
+
+    func artifact(_ sessionID: String, relPath: String) async throws -> ArtifactDetailResponse {
+        let encoded = Self.encodeRelPath(relPath)
+        return try await get("/v1/sessions/\(sessionID)/artifacts/\(encoded)", as: ArtifactDetailResponse.self)
+    }
+
+    /// A text file on the runner's Mac, for a `file://` link in an answer.
+    func localFile(_ path: String) async throws -> LocalFile {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=#?")
+        let q = path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
+        return try await get("/v1/file?path=\(q)", as: LocalFile.self)
+    }
+
+    func artifactFeedback(_ sessionID: String, relPath: String, action: String, text: String? = nil) async throws -> ArtifactFeedbackResponse {
+        let encoded = Self.encodeRelPath(relPath)
+        var body: [String: Any] = ["action": action]
+        if let text, !text.isEmpty { body["text"] = text }
+        let data = try await post("/v1/sessions/\(sessionID)/artifacts/\(encoded)/feedback", body, timeout: 120)
+        return try await Self.decode(ArtifactFeedbackResponse.self, from: data)
     }
 
     /// The live event stream on its own URLSession and background decoding task.
-    /// Sends `v=2` for incremental `swarm_members`/`swarm_board` deltas (legacy swarmd ignores `v=2` safely).
+    /// Sends `v=3`: incremental `swarm_board` appends and `swarm_members_delta` (only the members that
+    /// changed) instead of the whole member list on every change (an older runner treats it as `v=2`).
     func events(since: Int, boot: String) -> AsyncThrowingStream<ServerEvent, Error> {
         let req: URLRequest
         do {
-            req = try request("/v1/events?v=2&since=\(since)&boot=\(boot)", timeout: 45)
+            req = try request("/v1/events?v=3&since=\(since)&boot=\(boot)", timeout: 45)
         } catch {
             return AsyncThrowingStream { $0.finish(throwing: error) }
         }
@@ -249,7 +434,7 @@ struct API {
                         let gap = Date().timeIntervalSince(last)
                         last = Date()
                         maxGap = max(maxGap, gap)
-                        // swarmd pings every 15 s: a longer silence means the link held the bytes back.
+                        // the runner pings every 15 s: a longer silence means the link held the bytes back.
                         if gap > 25 { Telemetry.log("sse_stall", ms: gap * 1000) }
                         if line.isEmpty {
                             eventName = nil

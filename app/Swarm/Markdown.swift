@@ -18,7 +18,7 @@ struct MarkdownText: View {
         case paragraph(String)
         case heading(Int, String)
         case item(indent: Int, marker: String, text: String)
-        case code(String)
+        case code(String, lang: String)
         case quote(String)
         case rule
         case table([[String]])
@@ -32,6 +32,7 @@ struct MarkdownText: View {
         case .heading(let level, let s):
             Text(Self.inline(s))
                 .font(.ui(size: level <= 1 ? size + 5 : (level == 2 ? size + 3 : size + 1), weight: .semibold))
+                .textSelection(.enabled)
                 .padding(.top, 4)
         case .item(let indent, let marker, let s):
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -40,13 +41,11 @@ struct MarkdownText: View {
             }
             .padding(.leading, CGFloat(indent) * 18 + 2)
             .padding(.top, -3)
-        case .code(let s):
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(s).font(.ui(size: size - 4, design: .monospaced)).textSelection(.enabled).padding(12)
-            }
-            .background(Color.bubble, in: .rect(cornerRadius: 12))
+        case .code(let s, let lang):
+            CodeBlock(code: s, lang: lang, size: size - 4)
         case .quote(let s):
             Text(Self.inline(s)).font(.ui(size: size)).foregroundStyle(Color.ink2).lineSpacing(4)
+                .textSelection(.enabled)
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) { Capsule().fill(Color.line).frame(width: 3) }
         case .rule:
@@ -59,6 +58,7 @@ struct MarkdownText: View {
                             ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
                                 Text(Self.inline(cell))
                                     .font(.ui(size: size - 2, weight: r == 0 ? .semibold : .regular))
+                                    .textSelection(.enabled)
                                     .fixedSize(horizontal: true, vertical: false)
                             }
                         }
@@ -67,7 +67,7 @@ struct MarkdownText: View {
                 }
                 .padding(12)
             }
-            .background(Color.bubble.opacity(0.6), in: .rect(cornerRadius: 12))
+            .background(Color.bubble.opacity(0.6), in: .rect(cornerRadius: Corner.block))
         }
     }
 
@@ -75,6 +75,11 @@ struct MarkdownText: View {
     /// update and tab switch; parsing each post again each time is what made it stutter.
     @MainActor private static var blockCache: [String: [Block]] = [:]
     @MainActor private static var inlineCache: [String: AttributedString] = [:]
+
+    @MainActor static func clearCaches() {
+        blockCache.removeAll()
+        inlineCache.removeAll()
+    }
 
     @MainActor static func inline(_ s: String) -> AttributedString {
         if let hit = inlineCache[s] { return hit }
@@ -98,16 +103,70 @@ struct MarkdownText: View {
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible)
         var out = (try? AttributedString(markdown: s, options: options)) ?? AttributedString(s)
+        boldLeftovers(&out)
         for run in out.runs where run.inlinePresentationIntent?.contains(.code) == true {
             out[run.range].backgroundColor = Color.bubble
         }
         return out
     }
 
+    /// Apple's parser follows CommonMark's flanking rules, so `**标题（注）**：` or `前**粗（x）**后`
+    /// keeps its asterisks: a `**` between full-width punctuation and CJK text does not count. Any
+    /// `**…**` left as text (outside code, not starting or ending with a space) becomes bold here.
+    nonisolated static func boldLeftovers(_ out: inout AttributedString) {
+        var from = 0
+        while true {
+            let chars = Array(out.characters)
+            guard let open = find("**", in: chars, from: from),
+                  let close = find("**", in: chars, from: open + 3) else { return }
+            let inner = (open + 2)..<close
+            if chars[inner.lowerBound].isWhitespace || chars[inner.upperBound - 1].isWhitespace || chars[inner].contains("*") {
+                from = open + 1
+                continue
+            }
+            if out[range(out, open, close + 2)].runs.contains(where: { $0.inlinePresentationIntent?.contains(.code) == true }) {
+                from = open + 1
+                continue
+            }
+            // Runs as character offsets: indices do not survive a mutation.
+            var pieces: [(Int, Int, InlinePresentationIntent?)] = []
+            var lo = inner.lowerBound
+            for run in out[range(out, inner.lowerBound, inner.upperBound)].runs {
+                let n = out[run.range].characters.count
+                pieces.append((lo, lo + n, run.inlinePresentationIntent))
+                lo += n
+            }
+            for (a, b, intent) in pieces {
+                out[range(out, a, b)].inlinePresentationIntent = (intent ?? []).union(.stronglyEmphasized)
+            }
+            out.removeSubrange(range(out, close, close + 2))
+            out.removeSubrange(range(out, open, open + 2))
+            from = close - 2
+        }
+    }
+
+    private nonisolated static func range(_ s: AttributedString, _ lo: Int, _ hi: Int) -> Range<AttributedString.Index> {
+        let c = s.characters
+        let start = c.index(c.startIndex, offsetBy: lo)
+        return start..<c.index(start, offsetBy: hi - lo)
+    }
+
+    private nonisolated static func find(_ marker: String, in chars: [Character], from: Int) -> Int? {
+        let m = Array(marker)
+        guard from >= 0, chars.count >= m.count else { return nil }
+        var i = from
+        while i + m.count <= chars.count {
+            if Array(chars[i..<(i + m.count)]) == m { return i }
+            i += 1
+        }
+        return nil
+    }
+
     nonisolated static func parseBlocks(_ text: String) -> [Block] {
         var blocks: [Block] = []
         var para: [String] = []
         var code: [String]?
+        var codeLang = ""
         var table: [[String]] = []
 
         func flush() {
@@ -125,11 +184,13 @@ struct MarkdownText: View {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("```") {
                 if let c = code {
-                    blocks.append(.code(c.joined(separator: "\n")))
+                    blocks.append(.code(c.joined(separator: "\n"), lang: codeLang))
                     code = nil
+                    codeLang = ""
                 } else {
                     flush()
                     code = []
+                    codeLang = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
                 }
                 continue
             }
@@ -189,7 +250,7 @@ struct MarkdownText: View {
             if !table.isEmpty { flush() }
             para.append(line)
         }
-        if let c = code { blocks.append(.code(c.joined(separator: "\n"))) }
+        if let c = code { blocks.append(.code(c.joined(separator: "\n"), lang: codeLang)) }
         flush()
         return blocks
     }

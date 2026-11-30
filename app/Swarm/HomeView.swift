@@ -18,21 +18,27 @@ struct HomeView: View {
     @State private var previewImages: PreviewRequest?
 
     private var active: [SessionSummary] {
-        model.sessions.filter { $0.working || $0.waitingOnYou }.prefix(4).map { $0 }
+        model.sessions.filter { s in
+            let state = model.agentState(s.id)
+            return state?.isBusy == true || state == .asking
+        }.prefix(4).map { $0 }
     }
 
     private var syncToken: Int {
         var h = Hasher()
-        h.combine(model.newSwarm)
+        h.combine(model.newMode)
         h.combine(model.newFolder)
         h.combine(model.newModel)
         h.combine(model.meta?.model)
         h.combine(model.meta?.models)
+        h.combine(model.meta?.claudeModels)
+        h.combine(model.meta?.claudeModel)
         h.combine(model.meta?.folders)
         h.combine(active)
         h.combine(sending)
         h.combine(error)
         h.combine(model.connected)
+        h.combine(model.connectionTrouble)
         h.combine(model.lastError)
         return h.finalize()
     }
@@ -40,6 +46,7 @@ struct HomeView: View {
     var body: some View {
         ChatWebView(host: host)
             .ignoresSafeArea(.container, edges: [.top, .bottom])
+            .ignoresSafeArea(.keyboard, edges: .bottom)
             .background(Color.paper.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .photosPicker(isPresented: $showPhotos, selection: $photos, maxSelectionCount: ImagePrep.maxAttachments, matching: .images)
@@ -68,7 +75,7 @@ struct HomeView: View {
                 }
             }
             .onAppear {
-                model.activeSessionID = nil
+                host.topInset = 0
                 bindHost()
                 pushHome()
                 if nav.keys.focusHome || UserDefaults.standard.bool(forKey: "focus") {
@@ -80,12 +87,14 @@ struct HomeView: View {
                 }
             }
             .onChange(of: syncToken) { _, _ in
-                pushHome()
+                if nav.current == nil { pushHome() }
             }
             .toolbar {
                 if nav.hasDrawer {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button { nav.toggle() } label: { RoundIcon(symbol: "menu") }.accessibilityLabel("Chats")
+                        Button { nav.toggle() } label: { RoundIcon(symbol: RoundIcon.chats) }
+                            .buttonBorderShape(.circle)
+                            .accessibilityLabel("Chats")
                     }
                 }
             }
@@ -96,38 +105,58 @@ struct HomeView: View {
         host.onAction = { action in
             handleWebAction(action)
         }
+        host.onReloadReady = {
+            if nav.current == nil { pushHome() }
+        }
+        host.onInteraction = { [nav] in
+            nav.keys.paneFocused = false
+        }
     }
 
     private func pushHome() {
-        let shownError = error ?? (!model.connected ? model.lastError : nil)
+        let shownError = error ?? (!model.connected && model.connectionTrouble ? model.lastError : nil)
         host.setHome(
-            mode: model.newSwarm ? "swarm" : "chat",
+            mode: model.newMode,
             folders: model.meta?.folders ?? [],
             selectedFolder: model.newFolder,
-            model: model.newModel ?? model.meta?.model,
-            models: model.meta?.models ?? [],
+            model: model.newModel ?? model.newDefaultModel,
+            models: model.newModels,
+            engines: engines,
             active: active,
             sending: sending,
-            error: shownError
+            error: shownError,
+            draft: model.drafts[""] ?? ""
         )
+    }
+
+    /// Antigravity, and Claude Code when the runner offers it, each with the model chosen for it.
+    private var engines: [HomeEngine] {
+        let meta = model.meta
+        var list = [HomeEngine(mode: "chat", name: "Antigravity", models: meta?.models ?? [],
+                               model: model.newMode == "chat" ? (model.newModel ?? meta?.model) : meta?.model)]
+        if let claude = meta?.claudeModels, !claude.isEmpty {
+            list.append(HomeEngine(mode: "claude", name: "Claude Code", models: claude,
+                                   model: model.newMode == "claude" ? (model.newModel ?? meta?.claudeModel) : meta?.claudeModel))
+        }
+        return list
     }
 
     private func handleWebAction(_ action: WebAction) {
         switch action {
         case .createSession(let mode, let folder, let modelChoice, let rawText, let incoming):
-            model.newSwarm = (mode == "swarm")
+            model.newMode = mode
             model.newFolder = folder.isEmpty ? nil : folder
             if let m = modelChoice, !m.isEmpty { model.newModel = m }
             start(rawText: rawText, incoming: incoming)
 
-        case .send(let rawText, _, let incoming):
+        case .send(let rawText, _, _, let incoming):
             start(rawText: rawText, incoming: incoming)
 
         case .setModel(let m):
             if !m.isEmpty { model.newModel = m }
 
         case .setMode(let mode):
-            model.newSwarm = (mode == "swarm")
+            model.newMode = mode
 
         case .setFolder(let folder):
             model.newFolder = folder.isEmpty ? nil : folder
@@ -150,6 +179,9 @@ struct HomeView: View {
         case .copyText(let text):
             UIPasteboard.general.string = text
 
+        case .openLink(let url):
+            UIApplication.shared.open(url)
+
         default:
             break
         }
@@ -166,44 +198,30 @@ struct HomeView: View {
             do {
                 let id = try await model.create(text: text, attachments: files)
                 model.drafts[""] = ""
-                host.sendCommand("clearDraft")
-                open(id)
+                sending = false
+                if nav.current == nil {
+                    host.sendCommand("clearDraft")
+                    open(id)
+                }
             } catch {
                 self.error = error.localizedDescription
+                sending = false
+                if nav.current == nil {
+                    pushHome()
+                }
             }
-            sending = false
-            pushHome()
         }
     }
 
     private func stagePhotos(_ items: [PhotosPickerItem]) async {
-        var staged: [(id: String, attachment: Attachment)] = []
-        for item in items.prefix(ImagePrep.maxAttachments) {
-            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-            let mime = ImagePrep.sniffMIME(data) ?? "image/jpeg"
-            let name = ImageCounter.nextName(prefix: "photo", ext: mime == "image/png" ? "png" : "jpg")
-            if let att = await ImagePrep.normalizeAsync(data: data, name: name, mime: mime) {
-                let id = ChatMediaCache.shared.saveDraft(att)
-                staged.append((id, att))
-            }
-        }
-        host.appendAttachments(staged)
+        let attachments = await ImagePrep.photos(items)
+        guard nav.current == nil else { return }
+        host.stage(attachments)
     }
 
     private func stageFiles(_ urls: [URL]) async {
-        var staged: [(id: String, attachment: Attachment)] = []
-        for url in urls.prefix(ImagePrep.maxAttachments) {
-            let scoped = url.startAccessingSecurityScopedResource()
-            let data = try? Data(contentsOf: url)
-            if scoped { url.stopAccessingSecurityScopedResource() }
-            guard let data else { continue }
-            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-                ?? ImagePrep.sniffMIME(data) ?? "application/octet-stream"
-            if let att = await ImagePrep.normalizeAsync(data: data, name: url.lastPathComponent, mime: mime) {
-                let id = ChatMediaCache.shared.saveDraft(att)
-                staged.append((id, att))
-            }
-        }
-        host.appendAttachments(staged)
+        let attachments = await ImagePrep.files(urls)
+        guard nav.current == nil else { return }
+        host.stage(attachments)
     }
 }
