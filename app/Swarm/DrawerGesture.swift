@@ -70,8 +70,8 @@ struct DrawerPanGesture: UIGestureRecognizerRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var mode: Mode
-        /// Narrow bezel strip so intentional edge swipes open drawers without stealing WebView horizontal scrolls.
-        private let edgeInset: CGFloat = 32
+        /// The edge strip (`Space.edgeSwipe`): swipes starting there open the drawers; the page leaves it alone.
+        private let edgeInset = Space.edgeSwipe
         private var touchInHorizontalScroll = false
         private var touchStart: CGPoint?
 

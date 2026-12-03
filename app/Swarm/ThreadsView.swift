@@ -16,9 +16,6 @@ struct ThreadsView: View {
     /// not re-run when `nav.current` changes, so a passed-in value kept the launch selection and
     /// the iPad and Mac sidebars never moved their highlight.
     private var selection: String? { nav.current }
-#if !targetEnvironment(macCatalyst)
-    @Environment(\.openWindow) private var openWindow
-#endif
     @FocusState private var searching: Bool
     /// The sidebar list keeps its own side margin, so these insets put a row's highlight on the
     /// search field's edges. Measured: on the Mac the field spans 8–336pt and the margin is 10.5pt;
@@ -33,12 +30,13 @@ struct ThreadsView: View {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return model.sessions }
         return model.sessions.filter {
-            $0.title.localizedCaseInsensitiveContains(q) || $0.preview.localizedCaseInsensitiveContains(q)
+            Fuzzy.score(q, plain($0.title)) != nil || $0.preview.localizedCaseInsensitiveContains(q)
                 || ($0.cwd ?? "").localizedCaseInsensitiveContains(q)
         }
     }
 
     var body: some View {
+        let _ = Perf.count("body.ThreadsView")
         let all = filtered
         let pinned = all.filter(\.isPinned)
         let rest = all.filter { !$0.isPinned }
@@ -55,26 +53,10 @@ struct ThreadsView: View {
         .navigationTitle("Chats")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { try? await model.refreshList() }
-        .toolbar {
-#if !targetEnvironment(macCatalyst)
-            ToolbarItem(placement: .topBarLeading) {
-                Button {
-                    guard !nav.isIgnoringDrawerTap else { return }
-                    model.openSettings(openWindow)
-                } label: {
-                    RoundIcon(symbol: "gearshape")
-                }
-                .buttonBorderShape(.circle)
-                .accessibilityLabel("Settings")
-            }
-#endif
-            // Not the primary action: on the Mac that one is drawn as a filled accent button.
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(action: newChat) { RoundIcon(symbol: "square.and.pencil") }
-                    .buttonBorderShape(.circle)
-                    .accessibilityLabel("New chat")
-            }
-        }
+        // Settings and New Chat float at the sidebar's foot, over the list's soft bottom edge. No
+        // command center button: it opens from ⌘K, and without a keyboard it is not called up from
+        // the interface (the user, 2026-12-01).
+        .modifier(FootChrome(sidebar: sidebar, newChat: newChat))
         .textPrompt("Rename Section", isPresented: Binding(get: { renamingSection != nil }, set: { if !$0 { renamingSection = nil } }),
                     text: $name, placeholder: "Name") {
             if let old = renamingSection { Task { await model.renameSection(old, to: name) } }
@@ -102,7 +84,7 @@ struct ThreadsView: View {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return model.archived }
         return model.archived.filter {
-            $0.title.localizedCaseInsensitiveContains(q) || ($0.cwd ?? "").localizedCaseInsensitiveContains(q)
+            Fuzzy.score(q, plain($0.title)) != nil || ($0.cwd ?? "").localizedCaseInsensitiveContains(q)
         }
     }
 
@@ -160,7 +142,7 @@ struct ThreadsView: View {
         .environment(\.defaultMinListHeaderHeight, 0)
         .overlay {
             if !model.loadedOnce, model.lastError == nil {
-                ProgressView()
+                WaitSpinner()
             } else if model.loadedOnce, model.sessions.isEmpty, model.archived.isEmpty {
                 ContentUnavailableView("No chats yet", systemImage: "bubble.left")
             } else if let e = model.lastError, !model.connected, model.sessions.isEmpty {
@@ -216,6 +198,124 @@ struct ThreadsView: View {
     }
 }
 
+/// Where the foot goes. The iPhone drawer uses the system's bottom bar, with the search field
+/// between the buttons (where the system already put it), as in Mail and Notes. The iPad and Mac
+/// sidebar keep the search field at the top, which a system bottom bar takes away on the iPad, so
+/// they float `SidebarFoot` over the list fading out behind it.
+private struct FootChrome: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(Nav.self) private var nav
+    @Environment(\.openWindow) private var openWindow
+    let sidebar: Bool
+    let newChat: () -> Void
+
+    func body(content: Content) -> some View {
+#if targetEnvironment(macCatalyst)
+        fadingFoot(content)
+#else
+        if sidebar {
+            // The iPad root ignores the keyboard outside the split view, but the sidebar column is a
+            // UIKit container of its own: an external keyboard's shortcut bar still lifted the foot
+            // while the composer had focus (app-bugs#5).
+            fadingFoot(content)
+                .ignoresSafeArea(.keyboard, edges: .bottom)
+        } else {
+            content.toolbar {
+                ToolbarItem(placement: .bottomBar) {
+                    Button {
+                        guard !nav.isIgnoringDrawerTap else { return }
+                        model.openSettings(openWindow)
+                    } label: { RoundIcon(symbol: "gearshape") }
+                        .buttonBorderShape(.circle)
+                        .accessibilityLabel("Settings")
+                }
+                ToolbarSpacer(.flexible, placement: .bottomBar)
+                DefaultToolbarItem(kind: .search, placement: .bottomBar)
+                ToolbarSpacer(.flexible, placement: .bottomBar)
+                ToolbarItem(placement: .bottomBar) {
+                    Button(action: newChat) { RoundIcon(symbol: "square.and.pencil") }
+                        .buttonBorderShape(.circle)
+                        .accessibilityLabel("New chat")
+                }
+            }
+        }
+#endif
+    }
+
+    /// Top of the foot, in global coordinates, once laid out.
+    @State private var footTop: CGFloat?
+
+    /// The sidebar's foot over the list, which fades out behind it like the chat behind the
+    /// composer (`.composer-mask`). The system's scroll edge effect drew a hard-edged blur band in
+    /// a sidebar (app-bugs#7, "非常突兀"), and the column's background (glass, vibrancy) has no
+    /// color a gradient could end in, so the rows themselves fade to transparent instead.
+    private func fadingFoot(_ content: Content) -> some View {
+        content
+            .scrollEdgeEffectHidden(true, for: .bottom)
+            .mask {
+                GeometryReader { g in
+                    let top = (footTop ?? .greatestFiniteMagnitude) - g.frame(in: .global).minY
+                    Self.fade(height: g.size.height, top: top)
+                }
+                .ignoresSafeArea()
+            }
+            .safeAreaBar(edge: .bottom) {
+                SidebarFoot(newChat: newChat)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { footTop = $0 }
+            }
+    }
+
+    /// Opaque down to a row's height above the foot, then eased to clear at the buttons' bottom
+    /// edge, so the rows still show faintly behind the buttons.
+    private static func fade(height: CGFloat, top: CGFloat) -> LinearGradient {
+        let h = max(height, 1)
+        let start = min(max((top - PaneSafariBar.circleSize) / h, 0), 1)
+        let end = min(max((top + PaneSafariBar.circleSize) / h, start), 1)
+        let at = { (f: CGFloat) in start + (end - start) * f }
+        return LinearGradient(stops: [
+            .init(color: .black, location: start),
+            .init(color: .black.opacity(0.84), location: at(0.25)),
+            .init(color: .black.opacity(0.5), location: at(0.55)),
+            .init(color: .black.opacity(0.16), location: at(0.82)),
+            .init(color: .clear, location: end),
+        ], startPoint: .top, endPoint: .bottom)
+    }
+}
+
+/// The iPad and Mac sidebar's foot: Settings at the left, New Chat at the right, round glass buttons
+/// over the list fading out behind them (`FootChrome.fadingFoot`).
+private struct SidebarFoot: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Nav.self) private var nav
+    @Environment(\.openWindow) private var openWindow
+    let newChat: () -> Void
+
+    var body: some View {
+        HStack {
+            button("gearshape", label: "Settings") { model.openSettings(openWindow) }
+            Spacer(minLength: 0)
+            button("square.and.pencil", label: "New chat", action: newChat)
+        }
+        .padding(.horizontal, PaneSafariBar.horizontalPad)
+        .padding(.bottom, PaneSafariBar.bottomPad)
+    }
+
+    private func button(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        Button {
+            guard !nav.isIgnoringDrawerTap else { return }
+            action()
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: PaneSafariBar.iconSize, weight: .medium))
+                .foregroundStyle(.primary)
+                .frame(width: PaneSafariBar.circleSize, height: PaneSafariBar.circleSize)
+                .glassControl(.circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
 /// A pinned worker, indented under its coordinator's row: picking it opens it in the main column.
 private struct PinnedWorkerRow: View {
     @Environment(AppModel.self) private var model
@@ -226,9 +326,10 @@ private struct PinnedWorkerRow: View {
     @State private var hovering = false
 
     var body: some View {
+        let _ = Perf.count("body.PinnedWorkerRow")
         let members = model.swarms[swarmID]?.members ?? []
         let member = members.first { $0.conversation == pin.id }
-        let look = model.pinnedLook(pin, in: swarmID)
+        let look = model.look(of: pin.id)
         let name = member?.label ?? pin.name
         let unread = !selected && model.isUnread(pin)
         Button(action: open) {
@@ -290,7 +391,7 @@ private struct RowChrome: ViewModifier {
     }
 }
 
-/// Instructions or Plugins at the top of the chat list: a symbol where a chat has its avatar, and the name.
+/// Memory or Plugins at the top of the chat list: a symbol where a chat has its avatar, and the name.
 private struct PageRow: View {
     let page: Page
     let selected: Bool
@@ -330,7 +431,7 @@ private struct PageRow: View {
 /// The sizes of the chat list, one place for both row kinds so their columns line up.
 enum RowMetrics {
 #if targetEnvironment(macCatalyst)
-    // The Mac sidebar: 36 pt rows, 22 pt icons, 14 pt text.
+    // TestFlight's Mac sidebar (the user, 2026-11-27): 36 pt rows, 22 pt icons, 14 pt text.
     static let icon: CGFloat = 22
     static let workerIcon: CGFloat = 18
     static let height: CGFloat = 36
@@ -409,7 +510,7 @@ private struct SectionHeader: View {
     }
 
     // The sidebar's header already sits inside its own margin; these put the title's left edge on
-    // the rows' avatars (without them it sat 8 pt to their right on the iPad).
+    // the rows' avatars (build 208 measured it 8 pt to their right on the iPad).
 #if targetEnvironment(macCatalyst)
     private static let sideLeading: CGFloat = -5
     private static let sideTrailing: CGFloat = -9
@@ -434,10 +535,11 @@ struct SidebarRow<Items: View>: View {
     private var unread: Bool { !selected && model.isUnread(session) }
 
     var body: some View {
+        let _ = Perf.count("body.SidebarRow")
         ZStack(alignment: .trailing) {
             Button(action: open) {
                 HStack(spacing: 0) {
-                    AgentIcon(look: Looks.session(session), size: RowMetrics.icon,
+                    AgentIcon(look: model.look(of: session.id), size: RowMetrics.icon,
                               state: model.agentState(session.id),
                               unread: unread, spinner: true)
                         .padding(.leading, RowMetrics.lead)

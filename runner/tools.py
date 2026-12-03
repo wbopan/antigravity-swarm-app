@@ -2,12 +2,14 @@
 what the step is about.
 
     [icon] Read  app.js, lines 120–180
-    [icon] Searched the web  "swift concurrency"
+    [icon] Search the web  "swift concurrency"
 
-`row()` returns {"icon", "act": [doing, done], "detail"}. `act` is a verb phrase of two or three
-words, in the -ing form while the step runs and the past tense once it has finished; `detail` is
-the key argument (a file, a query, a command, a date range), possibly empty. Built-in tools carry
-a Material Symbol name; MCP tools carry "extension".
+`row()` returns {"icon", "act": [act, act], "detail"}. `act` is a verb phrase of two or three
+words in the plain (imperative) form, the same while the step runs and once it has finished: the
+row's shimmer and time say which. The pair keeps the shape
+older app builds read. `detail` is
+the key argument (a file, a query, a contact, a machine, a command, a date range), possibly empty.
+Built-in tools carry a Material Symbol name; MCP tools carry "extension".
 
 Every built-in agy and Claude Code tool has an entry; an MCP tool can get one in `MCP`. Anything
 else falls back to a verb found in its name.
@@ -18,7 +20,7 @@ Standard library only, Python 3.9 (macOS's system Python).
 import os
 import re
 
-from phrases import _ing, _past, IRREGULAR, REGULAR, inflect, clip, quote, cron_words, _span, _tag, _num
+from phrases import VERBS, is_verb, base, clip, quote, cron_words, _span, _tag, _num
 
 ACT_MAX = 40
 # The app ellipsizes to the width it has; this only bounds the payload.
@@ -28,12 +30,18 @@ MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
 # ---- helpers ----------------------------------------------------------------
 
+def cap(t):
+    return t[:1].upper() + t[1:]
+
+
 def A(verb, rest=""):
-    """("read", "chat") → ("Reading chat", "Read chat"). `verb` may be "sign in" (first word inflects)."""
-    head, _, more = verb.partition(" ")
-    tail = " ".join(x for x in (more, rest) if x)
-    tail = (" " + tail) if tail else ""
-    return _ing(head).capitalize() + tail, _past(head).capitalize() + tail
+    """("read", "chat") → ("Read chat", "Read chat"): the plain form, twice (see the module doc)."""
+    t = cap(" ".join(x for x in (verb, rest) if x))
+    return t, t
+
+
+def same(t):
+    return t, t
 
 
 def J(*parts):
@@ -61,7 +69,7 @@ def day(v):
     if not m:
         return t
     out = "%s %d" % (MONTHS[int(m.group(2)) - 1], int(m.group(3)))
-    if m.group(4) and (m.group(4), m.group(5)) != ("00", "00"):
+    if m.group(4) and (m.group(4), m.group(5)) not in (("00", "00"), ("23", "59")):
         out += " %s:%s" % (m.group(4), m.group(5))
     return out
 
@@ -71,7 +79,8 @@ def span(start, end=None):
     if a and b:
         return a if a == b else "%s – %s" % (a, b)
     if a:
-        return "from " + a
+        # A relative start ("7d", "2h") is a window back from now.
+        return ("last " + a) if re.fullmatch(r"\d+[mhdw]", a) else "from " + a
     if b:
         return "until " + b
     return ""
@@ -113,14 +122,24 @@ def member(name):
     return name if name.startswith("@") or not name else "@" + name
 
 
-# ---- MCP tools ----------------------------------------------------------------
-# Rows for particular MCP tools: tool → f(args) → ((doing, done), detail). Keep each to what a person
-# would want to see on one row. Tools without an entry get a row from guess().
-MCP = {}
+# ---- MCP tools --------------------------------------------------------------
+
+def _bare_id(v):
+    """A numeric or opaque id ("2802020561", "68e9…") that means nothing to a reader."""
+    t = str(v or "").strip()
+    return bool(t and (t.isdigit() or re.fullmatch(r"[0-9a-f-]{16,}", t, re.I) or re.fullmatch(r"x?[0-9a-f]{10,}", t, re.I)))
+
+
+# Optional overrides: tool -> f(args) -> ((doing, done), detail).
+MCP = {
+    # Agentix (the board's own plugin; its board tools are built-in rows)
+    "plan": lambda a: (A("update", "plan"), q(a.get("goal"), 60) or count(a.get("tasks"), "task")),
+    "whoami": lambda a: (A("check", "identity"), ""),
+}
 
 
 def guess(tool, server=""):
-    """A tool not in any table: the verb in its name first ("things_find_tasks" → "Found tasks")."""
+    """A tool not in any table: the verb in its name first ("notes_find_items" → "Find items")."""
     words = [w for w in str(tool).lower().split("_") if w]
     prefix = str(server or "").lower().split("_")[-1].split("-")[-1]
     if len(words) > 1 and words[0] in (prefix, "mcp"):
@@ -128,7 +147,7 @@ def guess(tool, server=""):
     if words and words[-1] == "status":
         return A("check", " ".join(words[:-1]) or "status")
     for i, w in enumerate(words):
-        if w in IRREGULAR or w in REGULAR or w == "exec" or w == "get":
+        if w in VERBS or w == "exec":
             rest = " ".join(words[:i] + words[i + 1:])
             if w == "get":
                 return A("fetch", rest)
@@ -141,13 +160,14 @@ def _first_scalar(a):
         return ""
     for k in ("query", "q", "keyword", "name", "title", "path", "url", "id"):
         v = a.get(k)
-        if isinstance(v, (str, int)) and str(v).strip():
+        if isinstance(v, (str, int)) and str(v).strip() and not (k == "id" and _bare_id(v)):
             return q(v) if k in ("query", "q", "keyword", "title") else s(v, 40)
     return ""
 
 
-def mcp_row(server, tool, args):
+def mcp_row(server, tool, args, out=""):
     a = args if isinstance(args, dict) else {}
+    tool = re.sub(r"^agentix_[0-9a-f]{6,}_", "", str(tool))  # agy names the agentix plugin per session
     icon = "extension"
     f = MCP.get(tool)
     if f:
@@ -157,6 +177,8 @@ def mcp_row(server, tool, args):
         except Exception:
             pass
     detail = _first_scalar(a)
+    if _bare_id(detail):
+        detail = ""
     if server:
         detail = J(detail, "on " + str(server).split("_")[-1])
     return icon, guess(tool, server), detail
@@ -165,26 +187,27 @@ def mcp_row(server, tool, args):
 # ---- built-in agy tools -----------------------------------------------------
 
 def _summary_act(summary, verb="run", obj="a command"):
-    """A model-written summary as the whole row ("Rendered web screenshots"), or verb + summary."""
+    """A model-written summary ("check skills and CLI tools"): its first word is the action, the rest
+    the detail, as written ("Check" + "skills and CLI tools")."""
     t = " ".join(str(summary or "").split())
     if not t:
         return A(verb, obj), ""
-    doing, done = inflect(t, "ing"), inflect(t, "past")
-    if doing and done:
-        # The verb is the action, the rest of the summary the detail: "Checked" + "skills and CLI tools".
-        d0, _, rest = doing.partition(" ")
-        d1, _, _ = done.partition(" ")
-        return (d0, d1), rest
-    return A(verb), t
+    head, _, rest = t.partition(" ")
+    plain = base(head)
+    if not plain:
+        return A(verb), t
+    return same(cap(plain)), rest
 
 
 def _read(a, summary):
     path = str(a.get("Path") or "")
-    m = re.search(r"\.system_generated/steps/(\d+)/output\.txt$", path)
-    if m:
-        return A("read", "output"), "of step " + m.group(1)
+    if re.search(r"\.system_generated/steps/\d+/output\.txt$", path):
+        return A("read", "saved output"), ""
     if re.search(r"\.system_generated/logs/transcript", path):
-        return A("read", "its transcript"), ""
+        return A("read", "subagent transcript"), ""
+    m = re.search(r"/antigravity-cli/mcp/[^/]*?([a-z]+)/([\w-]+)\.json$", path)
+    if m:
+        return A("read", "tool docs"), "%s/%s" % (m.group(1), m.group(2))
     name = fname(path) if path else (summary or "a file")
     start, end = _num(a.get("StartLine")), _num(a.get("EndLine"))
     if start and end and start <= 1:
@@ -196,14 +219,11 @@ def _read(a, summary):
     return A("read"), name
 
 
-def builtin_row(tool, verb, summary, a, post):
+def builtin_row(tool, verb, summary, a, post, out=""):
     """(icon, act, detail) for agy's own tools; None when `tool` is not one."""
     t = " ".join(str(summary or "").split())
+    out = str(out or "")
     if tool == "run_command":
-        if verb == "Canceled":
-            doing = inflect(t, "ing") if t else None
-            stopped = "Stopped " + (doing[0].lower() + doing[1:] if doing else "a command")
-            return "terminal", (stopped, stopped), ""
         act, detail = _summary_act(t or a.get("toolSummary"))
         return "terminal", act, detail
     if tool == "read_file":
@@ -214,7 +234,7 @@ def builtin_row(tool, verb, summary, a, post):
     if tool == "write_file":
         f = fname(a.get("Path")) or t
         if a.get("Append"):
-            return "edit", ("Appending to", "Appended to"), f
+            return "edit", A("append to"), f
         if verb == "Edited" or a.get("Overwrite"):
             return "edit", A("rewrite"), f
         return "note_add", A("create"), f
@@ -232,25 +252,28 @@ def builtin_row(tool, verb, summary, a, post):
         return "web", act, detail
     if tool == "read_board":
         m = re.match(r"(\d+) messages? from board \((#[^)]*)\)", t)
-        return "forum", A("read", "the board"), (m.group(2) if m else "")
+        if m:
+            return "forum", A("read", "the board"), m.group(2)
+        return "forum", A("read", "the board"), "no new posts" if re.search(r"No posts after #", out) else ""
     if tool == "swarm_wait":
-        what = "mentions" if a.get("mentions_only") or "@mentions" in t else "board messages"
-        since = a.get("since")
-        return "hourglass_empty", ("Waiting for " + what, "Waited for " + what), ("after #%s" % since) if since not in (None, "") else ""
+        what = "@mentions" if a.get("mentions_only") or "@mentions" in t else "new posts"
+        return "hourglass_empty", A("wait for", what), ""
     if tool == "post_message":
-        body = str(post or a.get("text") or "")
+        body = str(post or a.get("text") or a.get("message") or a.get("body") or "")
         to = re.match(r"\s*(@[\w.#-]+)", body)
         where = to.group(1) if to else "the board"
         text = re.sub(r"^\s*(?:@[\w.#-]+[ \t]*)+", "", body)
-        return "send", ("Posting to " + where, "Posted to " + where), clip(" ".join(str(a.get("title") or "").split()) or text, DETAIL_MAX)
+        return "send", A("post to", where), clip(" ".join(str(a.get("title") or "").split()) or text, DETAIL_MAX)
     if tool == "send_message":
-        who = re.sub(r"\s*\([^)]*\)$", "", t) or "an agent"
+        inner = re.search(r"\(([^)]+)\)\s*$", t)  # "Swarm Worker (hard-env-15)": the name is in the brackets
+        who = member(inner.group(1)) if inner else (t or "an agent")
         if who == "Parent Agent":
             who = "the parent agent"
         return "send", A("message", who), clip(str(a.get("Message") or a.get("message") or a.get("text") or ""), DETAIL_MAX)
     if tool == "swarm":
-        action = a.get("action") or ""
-        who = member(a.get("name") or re.sub(r"^worker\s+", "", t))
+        acts = ("add", "kill", "status", "models", "progress", "title", "model")
+        action = a.get("action") or (t if t in acts else "")
+        who = member(a.get("name") or ("" if t in acts else re.sub(r"^worker\s+", "", t)))
         if action == "add":
             return "person_add", A("start"), J(who, q(a.get("title"))) if a.get("title") else who
         if action == "kill":
@@ -266,28 +289,42 @@ def builtin_row(tool, verb, summary, a, post):
         if action == "model":
             model = re.sub(r"\s*\([\w.-]+\)$", "", t.split(" to ", 1)[-1]) if " to " in t else s(a.get("model"))
             return "hive", A("switch", who), ("to " + model) if model else ""
-        return "hive", A("update", "the swarm"), ""
+        # agy sometimes calls it without an action; its own verb still says what happened.
+        v = str(verb or "").lower()
+        name = member(a.get("name") or re.sub(r"^(worker|agent)\s+", "", t)) if (a.get("name") or t) and " " not in t.split(" ", 1)[-1] else ""
+        if v.startswith(("kill", "stop", "remov")):
+            return "person_remove", A("stop"), name
+        if v.startswith(("spawn", "start", "add", "creat", "launch")):
+            return "person_add", A("start"), name
+        return "hive", A("update", "the swarm"), name
     if tool == "read_conversation":
-        return "forum", A("read", "the conversation of"), member(a.get("agent"))
+        return "forum", A("read", "conversation"), member(a.get("agent"))
     if tool == "invoke_subagent":
-        return "robot_2", A("start", "subagent"), q(a.get("Role") or a.get("TypeName"))
+        return "robot_2", A("run", "subagent"), q(a.get("Role") or a.get("TypeName"))
     if tool == "manage_subagents":
-        return "robot_2", A("list", "subagents"), ""
+        action = str(a.get("Action") or "").lower()
+        if action == "kill" or str(verb).lower().startswith("kill"):
+            roles = re.search(r"Killed roles?: (.+)", out)
+            names = [re.sub(r"^.*\(([^)]+)\)$", r"\1", x.strip()) for x in roles.group(1).split(",")] if roles else []
+            ids = a.get("ConversationIds") if isinstance(a.get("ConversationIds"), list) else []
+            return "robot_2", A("stop", "subagent" if len(names or ids) <= 1 else "subagents"), J(*names) or count(ids, "subagent")
+        n = re.match(r"You have (\d+) active", out) or re.match(r"(\d+) subagents?", t)
+        return "robot_2", A("list", "subagents"), ("%s active" % n.group(1)) if n else ""
     if tool == "manage_task":
         action = str(a.get("Action") or "").lower()
         if action == "list":
             n = _num(t.split(" ")[0]) if t else None
             if n == 0:
-                return "task_alt", ("Listing background tasks", "Found no background tasks"), ""
-            return "task_alt", A("list", "background tasks"), (str(n) if n else "")
+                return "task_alt", A("list", "background tasks"), "none"
+            return "task_alt", A("list", "background tasks"), ("%d running" % n) if n else ""
         if action == "kill":
             return "task_alt", A("stop", "background task"), q(t)
-        return "task_alt", ("Checking on background task", "Checked on background task"), q(t)
+        return "task_alt", A("check", "background task"), q(t)
     if tool == "schedule":
         tag = _tag(a.get("Prompt"))
         if a.get("CronExpression"):
-            return "alarm", A("repeat", q(tag)) if tag else A("repeat", "a prompt"), cron_words(a["CronExpression"])
-        return "alarm", ("Waking up in", "Woke up after"), J(_span(a.get("DurationSeconds")), q(tag))
+            return "alarm", A("schedule", "a repeat"), J(q(tag), cron_words(a["CronExpression"]))
+        return "alarm", A("wake up in"), J(_span(a.get("DurationSeconds")), q(tag))
     if tool == "update_steps":
         steps = [x for x in (a.get("steps") or []) if isinstance(x, dict)] if isinstance(a.get("steps"), list) else []
         done = sum(1 for x in steps if x.get("status") == "done")
@@ -349,11 +386,21 @@ def claude_row(tool, a):
     if tool == "WebFetch":
         return "globe", A("read"), host(a.get("url"))
     if tool in ("Agent", "Task"):
-        return "robot_2", A("start", "subagent"), q(a.get("description") or a.get("subagent_type"))
+        return "robot_2", A("run", "subagent"), q(a.get("description") or a.get("subagent_type"))
     if tool == "Skill":
         return "extension", A("use", "a skill"), s(a.get("skill") or a.get("command"), 40)
     if tool == "ToolSearch":
-        return "extension", A("look", "up tools"), q(a.get("query"))
+        query = str(a.get("query") or "")
+        if query.startswith("select:"):
+            names = [x.split("__")[-1] for x in query[7:].split(",") if x.strip()]
+            servers = {x.split("__")[1].split("_")[-1] for x in query[7:].split(",") if x.count("__") >= 2}
+            prefix = (servers.pop() + ": ") if len(servers) == 1 else ""
+            return "extension", A("load", "tools"), prefix + ", ".join(names[:4])
+        return "extension", A("search", "tools"), q(query)
+    if tool == "TaskStop":
+        return "task_alt", A("stop", "background task"), ""
+    if tool == "TaskOutput":
+        return "task_alt", A("check", "background task"), ""
     if tool in ("ExitPlanMode", "EnterPlanMode"):
         return "map", A("propose", "a plan") if tool == "ExitPlanMode" else A("switch", "to planning"), ""
     if tool in ("ScheduleWakeup", "CronCreate"):
@@ -376,24 +423,26 @@ def board_detail(posts):
     return clip("@%s%s: %s" % (str(p.get("agent") or "").lstrip("@"), more, line), DETAIL_MAX)
 
 
-def row(name, verb="", summary="", args=None, post=""):
+def row(name, verb="", summary="", args=None, post="", out=""):
     a = args if isinstance(args, dict) else {}
     tool = str(name or "").split("/")[-1]
-    got = None if tool == "call_mcp_tool" else (builtin_row(tool, verb, summary, a, post) or claude_row(tool, a))
+    got = None if tool == "call_mcp_tool" else (builtin_row(tool, verb, summary, a, post, out) or claude_row(tool, a))
     if tool == "call_mcp_tool":
-        icon, act, detail = mcp_row(a.get("ServerName"), str(a.get("ToolName") or summary or "tool"), a.get("Arguments"))
+        icon, act, detail = mcp_row(a.get("ServerName"), str(a.get("ToolName") or summary or "tool"), a.get("Arguments"), out)
+        if act[0] == "Call tool":
+            act = A("call", "a tool")
     elif got:
         icon, act, detail = got
     elif tool.startswith("mcp__") and tool.count("__") >= 2:  # Claude Code: mcp__<server>__<tool>
         _, server, name = tool.split("__", 2)
-        icon, act, detail = mcp_row(server, name, a)
+        icon, act, detail = mcp_row(server, name, a, out)
     elif tool.startswith("mcp_"):
-        icon, act, detail = mcp_row("", tool[4:], a)
+        icon, act, detail = mcp_row("", tool[4:], a, out)
     elif tool in MCP:
-        icon, act, detail = mcp_row("", tool, a)
+        icon, act, detail = mcp_row("", tool, a, out)
     else:
         t = " ".join(str(summary or "").split())
-        if t and inflect(t, "past"):
+        if t and is_verb(t.split(" ")[0]):
             icon, (act, detail) = "build", _summary_act(t)
         else:
             icon, act, detail = "build", A("use"), tool
@@ -403,5 +452,5 @@ def row(name, verb="", summary="", args=None, post=""):
 
 def sentence(r, running=False):
     """The row as one line ("Read app.js, lines 120–180"), for older app builds."""
-    act = r["act"][0 if running else 1]
+    act = r["act"][0]
     return (act + " " + r["detail"]).strip() if r["detail"] else act

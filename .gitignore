@@ -1,6 +1,9 @@
 app/Config/Local.xcconfig
 app/*.xcodeproj
 app/build/
-__pycache__/
-.DS_Store
 app/Swarm/Info.plist
+swarmd/node_modules/
+swarmd/.wrangler/
+__pycache__/
+*.pyc
+.DS_Store

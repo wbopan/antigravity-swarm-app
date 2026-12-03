@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agentix": {
+      "type": "http",
+      "url": "https://YOUR_SWARMD_HOST/mcp/YOUR_PLUGIN_KEY"
+    }
+  }
+}

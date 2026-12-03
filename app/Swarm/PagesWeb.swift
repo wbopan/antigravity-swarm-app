@@ -22,11 +22,13 @@ final class PageWebHost {
         let config = WKWebViewConfiguration()
         config.userContentController.add(handler, name: "page")
         webView = WKWebView(frame: .zero, configuration: config)
+        BugReport.watch(webView, name: page)
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.alpha = 0
 #if DEBUG
         webView.isInspectable = true
 #endif
@@ -67,6 +69,13 @@ final class PageWebHost {
             webView.evaluateJavaScript("Page.init(\(json))")
             queue.forEach { webView.evaluateJavaScript($0) }
             queue.removeAll()
+            let show: () -> Void = { [weak self] in
+                guard let self, self.webView.alpha < 1 else { return }
+                PageTransition.arrive(self.webView)
+            }
+            webView.callAsyncJavaScript("await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+                                        arguments: [:], in: nil, in: .page) { _ in show() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: show)
         case "api":
             guard let id = body["id"] as? Int, let path = body["path"] as? String else { return }
             request(id: id, method: body["method"] as? String ?? "GET", path: path, body: body["body"] as? [String: Any])

@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""Self-contained MCP CLI for Agentix (`agentix`).
+
+Zero external dependencies. Set AGENTIX_MCP_URL (or edit MCP_URL below).
+"""
+
+from __future__ import annotations
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import json
+import mimetypes
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+SERVER = "agentix"
+MCP_URL = os.environ.get("AGENTIX_MCP_URL", "https://YOUR_SWARMD_HOST/mcp/YOUR_PLUGIN_KEY")
+SCHEMA_TYPES: dict[str, dict[str, list[str]]] = {"agents": {"channel": ["string"]}, "post": {"at": ["string"], "channel": ["string"], "text": ["string"], "title": ["string"], "to": ["array"]}, "progress": {"groups": ["array"]}, "progress_step": {"count": ["object"], "eta": ["string"], "involved": ["array"], "path": ["string"], "progress": ["number"], "status": ["string"], "step": ["string"], "title": ["string"]}, "read": {"channel": ["string"], "seqs": ["array"], "since": ["integer"]}, "read_conversation": {"agent": ["string"], "from_step": ["integer"], "steps": ["array"]}, "settings": {"key": ["string"], "value": []}, "spawn": {"brief": ["string"], "brief_title": ["string"], "channel": ["string"], "cwd": ["string"], "id": ["string"], "model": ["string"], "name": ["string"], "pinned": ["boolean"]}, "update": {"agent": ["string"], "archive": ["boolean"], "brief_title": ["string"], "color": ["string"], "cwd": ["string"], "face": ["string"], "model": ["string"], "name": ["string"], "pinned": ["boolean"], "section": ["string"], "shape": ["string"], "stop": ["boolean"], "under": ["string"]}, "wait": {"channel": ["string"], "since": ["integer"]}}
+
+PROTOCOL_VERSION = "2025-06-18"
+USER_AGENT = f"agentix-mcp-cli/{SERVER}"
+SESSIONS_PATH = Path(os.environ.get("MCP_SESSIONS_PATH", f"/tmp/mcp-sessions-{os.getuid()}.json"))
+MEDIA_DIR = Path(os.environ.get("MCP_MEDIA_DIR", "/tmp/mcp-media"))
+
+
+class CliError(RuntimeError):
+    pass
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def _session_key(slot: str) -> str:
+    return f"{SERVER}:{slot}"
+
+
+def _load_session(slot: str) -> str | None:
+    return _read_json(SESSIONS_PATH, {}).get(_session_key(slot))
+
+
+def _save_session(slot: str, sid: str | None) -> None:
+    data = _read_json(SESSIONS_PATH, {})
+    k = _session_key(slot)
+    if sid:
+        data[k] = sid
+    else:
+        data.pop(k, None)
+    _write_json(SESSIONS_PATH, data)
+
+
+def _http_post(payload: dict[str, Any], *, session_id: str | None, timeout: float) -> tuple[int, dict[str, str], bytes]:
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+    req = urllib.request.Request(
+        MCP_URL,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        return exc.code, hdrs, (exc.read() if exc.fp else b"")
+    except urllib.error.URLError as exc:
+        raise CliError(f"Network error contacting {SERVER} MCP: {exc}") from exc
+
+
+def _parse_rpc_body(content_type: str, raw: bytes, req_id: int | None) -> Any:
+    if not raw or req_id is None:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    if "text/event-stream" in content_type:
+        messages: list[Any] = []
+        data_lines: list[str] = []
+        for line in text.splitlines() + [""]:
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+            elif line == "" and data_lines:
+                chunk = "\n".join(data_lines)
+                data_lines.clear()
+                try:
+                    messages.append(json.loads(chunk))
+                except json.JSONDecodeError:
+                    pass
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("id") == req_id:
+                return msg
+        return messages[-1] if messages else None
+
+    parsed = json.loads(text)
+    if isinstance(parsed, list):
+        for msg in parsed:
+            if isinstance(msg, dict) and msg.get("id") == req_id:
+                return msg
+        return parsed[-1] if parsed else None
+    return parsed
+
+
+def mcp_initialize(*, slot: str | None = "default", timeout: float = 30.0) -> tuple[dict[str, Any], str | None]:
+    req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": f"{SERVER}-cli", "version": "1.0.0"},
+        },
+    }
+    status, hdrs, raw = _http_post(req, session_id=None, timeout=timeout)
+    msg = _parse_rpc_body(hdrs.get("content-type", ""), raw, 1) if status == 200 else raw.decode("utf-8", errors="replace")
+    if status != 200 or not isinstance(msg, dict) or "error" in msg:
+        raise CliError(f"MCP initialize failed on '{SERVER}' (HTTP {status}): {msg}")
+    sid = hdrs.get("mcp-session-id")
+    if sid:
+        if slot is not None:
+            _save_session(slot, sid)
+        _http_post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session_id=sid, timeout=15.0)
+    return msg["result"], sid
+
+
+def mcp_call(
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    slot: str | None = "default",
+    new_session: bool = False,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    if slot is not None and new_session:
+        _save_session(slot, None)
+
+    sid = _load_session(slot) if slot is not None else None
+    if sid is None:
+        _, sid = mcp_initialize(slot=slot, timeout=min(timeout, 30.0))
+
+    req: dict[str, Any] = {"jsonrpc": "2.0", "id": 2, "method": method}
+    if params is not None:
+        req["params"] = params
+
+    status, hdrs, raw = _http_post(req, session_id=sid, timeout=timeout)
+    if status in (400, 404) and sid:
+        if slot is not None:
+            _save_session(slot, None)
+        _, sid = mcp_initialize(slot=slot, timeout=min(timeout, 30.0))
+        status, hdrs, raw = _http_post(req, session_id=sid, timeout=timeout)
+
+    if slot is not None and hdrs.get("mcp-session-id"):
+        _save_session(slot, hdrs["mcp-session-id"])
+
+    msg = _parse_rpc_body(hdrs.get("content-type", ""), raw, 2) if status == 200 else raw.decode("utf-8", errors="replace")
+    if status != 200 or not isinstance(msg, dict):
+        raise CliError(f"MCP {method} failed on '{SERVER}' (HTTP {status}): {msg}")
+    if "error" in msg:
+        err = msg["error"]
+        raise CliError(f"MCP error {err.get('code')}: {err.get('message')}")
+    return msg["result"]
+
+
+def resolve_tool_name(name: str) -> str:
+    if name in SCHEMA_TYPES:
+        return name
+    candidates = [t for t in SCHEMA_TYPES if t.endswith(f"_{name}")]
+    if len(candidates) == 1:
+        return candidates[0]
+    prefixed = f"{SERVER}_{name}"
+    if prefixed in SCHEMA_TYPES:
+        return prefixed
+    return name
+
+
+def _coerce_value(raw: str, types: list[str] | None) -> Any:
+    tset = set(types or [])
+    if tset == {"string"} or (tset == {"string", "null"} and raw != "null"):
+        return raw
+    if "null" in tset and raw == "null":
+        return None
+    if "boolean" in tset and raw.lower() in ("true", "false"):
+        return raw.lower() == "true"
+    if "integer" in tset:
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    if "number" in tset:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    if ("array" in tset or "object" in tset) and raw[:1] in ("[", "{"):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+    if not tset:
+        if raw in ("true", "false", "null"):
+            return json.loads(raw)
+        if raw[:1] in ("[", "{"):
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                return raw
+        try:
+            return int(raw)
+        except ValueError:
+            try:
+                return float(raw)
+            except ValueError:
+                return raw
+    return raw
+
+
+def parse_tool_args(raw_args: list[str], tool_name: str) -> dict[str, Any]:
+    param_types = SCHEMA_TYPES.get(tool_name) or {}
+    args: dict[str, Any] = {}
+    i = 0
+    while i < len(raw_args):
+        tok = raw_args[i]
+        if tok in ("--json", "-j"):
+            if i + 1 >= len(raw_args):
+                raise CliError(f"{tok} requires a JSON object")
+            parsed = json.loads(raw_args[i + 1])
+            if not isinstance(parsed, dict):
+                raise CliError(f"{tok} argument must be a JSON object")
+            args.update(parsed)
+            i += 2
+        elif tok == "--stdin":
+            parsed = json.loads(sys.stdin.read())
+            if not isinstance(parsed, dict):
+                raise CliError("--stdin content must be a JSON object")
+            args.update(parsed)
+            i += 1
+        elif ":=" in tok:
+            k, v = tok.split(":=", 1)
+            args[k] = json.loads(v)
+            i += 1
+        elif "=" in tok and not tok.startswith("-"):
+            k, v = tok.split("=", 1)
+            args[k] = _coerce_value(v, param_types.get(k))
+            i += 1
+        elif tok.startswith("{"):
+            parsed = json.loads(tok)
+            if not isinstance(parsed, dict):
+                raise CliError("Inline JSON argument must be an object")
+            args.update(parsed)
+            i += 1
+        else:
+            raise CliError(f"Unrecognized argument '{tok}'. Use key=val, key:=<json>, --json '{{...}}', or --stdin.")
+    return args
+
+
+def _save_media(tool_name: str, index: int, b64_data: str, mime_type: str) -> Path:
+    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    ext = mimetypes.guess_extension(mime_type or "") or ".bin"
+    if ext == ".jpe":
+        ext = ".jpg"
+    out = MEDIA_DIR / f"{SERVER}-{tool_name}-{int(time.time() * 1000)}-{index}{ext}"
+    out.write_bytes(base64.b64decode(b64_data))
+    return out
+
+
+def extract_clean_json(tool_name: str, result: dict[str, Any]) -> Any:
+    media_files: list[str] = []
+    texts: list[str] = []
+    for idx, block in enumerate(result.get("content") or []):
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            texts.append(block.get("text", ""))
+        elif btype in ("image", "audio") and block.get("data"):
+            media_files.append(str(_save_media(tool_name, idx, block["data"], block.get("mimeType", "image/png"))))
+        elif btype == "resource" and isinstance(block.get("resource"), dict):
+            res = block["resource"]
+            if res.get("blob"):
+                media_files.append(str(_save_media(tool_name, idx, res["blob"], res.get("mimeType", "application/octet-stream"))))
+            elif res.get("text"):
+                texts.append(res["text"])
+
+    if result.get("isError"):
+        return {"error": "\n".join(t for t in texts if t) or "Tool error", "isError": True}
+
+    structured = result.get("structuredContent")
+    if structured is not None:
+        payload = structured["data"] if isinstance(structured, dict) and set(structured.keys()) == {"data"} else structured
+        if media_files and isinstance(payload, dict):
+            return {**payload, "_media": media_files}
+        return payload
+
+    if len(texts) == 1 and not media_files:
+        try:
+            return json.loads(texts[0])
+        except Exception:
+            return {"text": texts[0]}
+    out: dict[str, Any] = {}
+    if texts:
+        out["text"] = "\n".join(texts)
+    if media_files:
+        out["media"] = media_files
+    return out
+
+
+def render_result(tool_name: str, result: dict[str, Any], *, mode: str) -> int:
+    if mode == "raw":
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 1 if result.get("isError") else 0
+    if mode == "json":
+        print(json.dumps(extract_clean_json(tool_name, result), ensure_ascii=False, indent=2))
+        return 1 if result.get("isError") else 0
+
+    texts: list[str] = []
+    for idx, block in enumerate(result.get("content") or []):
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            texts.append(block.get("text", ""))
+        elif btype in ("image", "audio") and block.get("data"):
+            saved = _save_media(tool_name, idx, block["data"], block.get("mimeType", "image/png"))
+            print(f"[{btype} saved: {saved}]")
+        elif btype == "resource" and isinstance(block.get("resource"), dict):
+            res = block["resource"]
+            if res.get("blob"):
+                saved = _save_media(tool_name, idx, res["blob"], res.get("mimeType", "application/octet-stream"))
+                print(f"[resource saved: {saved}]")
+            elif res.get("text"):
+                texts.append(res["text"])
+
+    for t in texts:
+        if t:
+            print(t)
+
+    structured = result.get("structuredContent")
+    if structured is not None:
+        redundant = False
+        if len(texts) == 1:
+            try:
+                parsed = json.loads(texts[0])
+                if parsed == structured or (
+                    isinstance(structured, dict) and set(structured.keys()) == {"data"} and parsed == structured["data"]
+                ):
+                    redundant = True
+            except Exception:
+                pass
+        if not redundant:
+            print(json.dumps(structured, ensure_ascii=False, indent=2))
+
+    return 1 if result.get("isError") else 0
+
+
+def run_batch(args: list[str], *, slot: str | None, timeout: float) -> int:
+    concurrency = 6
+    default_tool: str | None = None
+    i = 0
+    while i < len(args):
+        if args[i] in ("-c", "--concurrency") and i + 1 < len(args):
+            concurrency = max(1, int(args[i + 1]))
+            i += 2
+        elif not args[i].startswith("-") and default_tool is None:
+            default_tool = resolve_tool_name(args[i])
+            i += 1
+        else:
+            raise CliError(f"Unknown batch option: {args[i]}")
+
+    raw_stdin = sys.stdin.read().strip()
+    if not raw_stdin:
+        return 0
+    if raw_stdin.startswith("["):
+        items = json.loads(raw_stdin)
+    else:
+        items = [json.loads(line) for line in raw_stdin.splitlines() if line.strip()]
+
+    tasks: list[tuple[int, str, dict[str, Any]]] = []
+    for idx, item in enumerate(items):
+        if isinstance(item, dict) and ("tool" in item and ("args" in item or "arguments" in item or default_tool is None)):
+            tname = resolve_tool_name(str(item["tool"]))
+            targs = item.get("args") if "args" in item else item.get("arguments", {})
+        elif default_tool is not None and isinstance(item, dict):
+            tname = default_tool
+            targs = item
+        else:
+            raise CliError(f"Batch item {idx} must be {{'tool': '...', 'args': {{...}}}} or an args dict with a default tool")
+        tasks.append((idx, tname, targs))
+
+    def _one(task: tuple[int, str, dict[str, Any]]) -> dict[str, Any]:
+        idx, tname, targs = task
+        try:
+            res = mcp_call("tools/call", {"name": tname, "arguments": targs}, slot=slot, timeout=timeout)
+            ok = not bool(res.get("isError"))
+            return {"index": idx, "tool": tname, "ok": ok, "result": extract_clean_json(tname, res)}
+        except Exception as exc:
+            return {"index": idx, "tool": tname, "ok": False, "error": str(exc)}
+
+    any_failed = False
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        for out in pool.map(_one, tasks):
+            if not out["ok"]:
+                any_failed = True
+            print(json.dumps(out, ensure_ascii=False))
+    return 1 if any_failed else 0
+
+
+def format_tool_signature(tool: dict[str, Any]) -> str:
+    schema = tool.get("inputSchema") or {}
+    props = schema.get("properties") or {}
+    req = set(schema.get("required") or [])
+    parts: list[str] = []
+    tmap = SCHEMA_TYPES.get(tool["name"]) or {}
+    for pname, pspec in props.items():
+        types = [x for x in (tmap.get(pname) or []) if x != "null"]
+        if not types and isinstance(pspec, dict) and isinstance(pspec.get("type"), str):
+            types = [pspec["type"]]
+        tlabel = "/".join(types) if types else "any"
+        opt = "" if pname in req else "?"
+        parts.append(f"{pname}{opt}: {tlabel}")
+    desc = (tool.get("description") or "").strip().splitlines()[0] if tool.get("description") else ""
+    sig = f"{tool['name']}({', '.join(parts)})"
+    return f"{sig} — {desc}" if desc else sig
+
+
+def usage() -> str:
+    prog = Path(sys.argv[0]).name
+    return (
+        f"Usage:\n"
+        f"  {prog} tools [--json]\n"
+        f"  {prog} info\n"
+        f"  {prog} help <tool>\n"
+        f"  {prog} [-o json | --raw] [--timeout SEC] [--session NAME] [--new-session] <tool> [key=val ...] [key:=json ...] [--json '{{...}}'] [--stdin]\n"
+        f"  {prog} parallel [default_tool] [-c CONCURRENCY] < calls.jsonl"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    mode = "text"
+    timeout = 120.0
+    slot: str | None = "default"
+    new_session = False
+
+    cleaned: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] in ("-o", "--output") and i + 1 < len(args):
+            mode = args[i + 1]
+            i += 2
+        elif args[i] == "--json-out":
+            mode = "json"
+            i += 1
+        elif args[i] == "--raw":
+            mode = "raw"
+            i += 1
+        elif args[i] == "--timeout" and i + 1 < len(args):
+            timeout = float(args[i + 1])
+            i += 2
+        elif args[i] == "--session" and i + 1 < len(args):
+            slot = args[i + 1]
+            i += 2
+        elif args[i] == "--stateless":
+            slot = None
+            i += 1
+        elif args[i] == "--new-session":
+            new_session = True
+            i += 1
+        else:
+            cleaned.append(args[i])
+            i += 1
+    args = cleaned
+
+    if not args or args[0] in ("-h", "--help"):
+        print(usage())
+        return 0
+
+    try:
+        cmd = args[0]
+        if cmd in ("tools", "--tools") and cmd not in SCHEMA_TYPES:
+            res = mcp_call("tools/list", slot=slot, new_session=new_session, timeout=timeout)
+            if "--json" in args[1:] or mode == "json":
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                for t in res.get("tools", []):
+                    print(format_tool_signature(t))
+            return 0
+
+        if cmd in ("info", "--info") and cmd not in SCHEMA_TYPES:
+            res, _ = mcp_initialize(slot=slot, timeout=timeout)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if cmd in ("help", "--help-tool") and cmd not in SCHEMA_TYPES:
+            if len(args) < 2:
+                raise CliError("Usage: help <tool>")
+            target = resolve_tool_name(args[1])
+            res = mcp_call("tools/list", slot=slot, new_session=new_session, timeout=timeout)
+            for t in res.get("tools", []):
+                if t.get("name") == target:
+                    print(json.dumps(t, ensure_ascii=False, indent=2))
+                    return 0
+            raise CliError(f"Tool '{args[1]}' not found on '{SERVER}'.")
+
+        if cmd in ("parallel", "--parallel") and cmd not in SCHEMA_TYPES:
+            batch_slot = slot if slot not in ("default", None) else None
+            return run_batch(args[1:], slot=batch_slot, timeout=timeout)
+
+        if cmd == "call" and len(args) >= 2 and "call" not in SCHEMA_TYPES:
+            args = args[1:]
+            cmd = args[0]
+
+        tool_name = resolve_tool_name(cmd)
+        tool_args = parse_tool_args(args[1:], tool_name)
+        res = mcp_call(
+            "tools/call",
+            {"name": tool_name, "arguments": tool_args},
+            slot=slot,
+            new_session=new_session,
+            timeout=timeout,
+        )
+        return render_result(tool_name, res, mode=mode)
+    except CliError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

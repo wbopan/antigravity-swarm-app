@@ -106,15 +106,18 @@ struct InfoView: View {
 
     /// Each kind the runner reports, in its order; one color per kind, shared with Time where they mean the same.
     private func contextParts(_ groups: [SessionInfo.Group]) -> [UsageBar.Part] {
-        let colors: [String: Color] = [
+        groups.map { .init(name: $0.name, tokens: $0.tokens, color: Self.contextColor($0.key)) }
+    }
+
+    static func contextColor(_ key: String?) -> Color {
+        [
             "system": .gray, "tools": .green, "skills": .mint, "rules": .pink, "summary": .yellow,
             "user": .indigo, "thinking": .purple, "replies": .blue, "results": .orange, "notices": .brown,
-        ]
-        return groups.map { .init(name: $0.name, tokens: $0.tokens, color: colors[$0.key ?? ""] ?? Color(.systemGray3)) }
+        ][key ?? ""] ?? Color(.systemGray3)
     }
 
     static func timeColor(_ key: String) -> Color {
-        ["first_token": .yellow, "thinking": .purple, "output": .blue, "tools": .orange][key] ?? Color(.systemGray3)
+        ["first_token": .yellow, "thinking": .purple, "output": .blue, "tools": .orange, "retries": .red][key] ?? Color(.systemGray3)
     }
 
     private func load() async {

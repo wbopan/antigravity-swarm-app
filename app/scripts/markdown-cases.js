@@ -1,5 +1,5 @@
 // Inline Markdown cases agents actually write (CJK punctuation next to markers, bare URLs in bold
-// or Chinese text). Run: node scripts/markdown-cases.js
+// or Chinese text). Run: node apps/swarm/ios/scripts/markdown-cases.js
 "use strict";
 const assert = require("assert");
 const path = require("path");
@@ -66,5 +66,10 @@ for (const [s, want] of sourceCases) {
 }
 const mention = Object.assign(/@\[([^\]\n]+)\]/y, { html: (m) => `<i>@${m[1]}</i>` });
 assert.strictEqual(md.renderSource("**看 @[a*b]**", mention), '<strong><span class="md-mk">**</span>看 <i>@a*b</i><span class="md-mk">**</span></strong>');
+// A known agent's @id alone in inline code is that agent, like a bare @id; other code stays code.
+md.mention = (id) => (id === "lead" ? "<i>lead</i>" : null);
+assert.strictEqual(html("问 `@lead` 和 @lead，`@types/node` `@nobody` `a @lead`"),
+  "问 <i>lead</i> 和 <i>lead</i>，<code>@types/node</code> <code>@nobody</code> <code>a @lead</code>");
+md.mention = null;
 if (failed) process.exit(1);
-console.log(`markdown cases: ${cases.length + sourceCases.length + 2} passed`);
+console.log(`markdown cases: ${cases.length + sourceCases.length + 3} passed`);

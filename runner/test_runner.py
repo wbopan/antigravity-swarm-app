@@ -128,7 +128,7 @@ def _write_db(path, steps):
         con.close()
 
 
-class _RunnerHTTPTestBase(unittest.TestCase):
+class _SwarmdHTTPTestBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = self.tmp.name
@@ -143,9 +143,12 @@ class _RunnerHTTPTestBase(unittest.TestCase):
         self._orig = {
             "DIRS": runner.DIRS,
             "STATE": runner.STATE,
+            "AUTHORED": runner.AUTHORED,
+            "_authored": runner._authored,
             "UPLOADS": runner.UPLOADS,
             "MODELS_CACHE": runner.MODELS_CACHE,
             "ORGANIZE": runner.ORGANIZE,
+            "GROUPS": runner.GROUPS,
             "SETTINGS_FILE": runner.SETTINGS_FILE,
             "INSTRUCTIONS_FILE": runner.INSTRUCTIONS_FILE,
             "RULES_DIR": runner.RULES_DIR,
@@ -158,15 +161,18 @@ class _RunnerHTTPTestBase(unittest.TestCase):
 
         runner.DIRS = {"cli": self.cli_dir, "app": self.app_dir}
         runner.STATE = self.state_dir
+        runner.AUTHORED, runner._authored = os.path.join(self.state_dir, "authored.json"), None
         runner.UPLOADS = self.uploads_dir
         runner.MODELS_CACHE = os.path.join(self.state_dir, "models.json")
         runner.ORGANIZE = os.path.join(self.state_dir, "organize.json")
+        runner.GROUPS = os.path.join(self.state_dir, "groups")
         runner.SETTINGS_FILE = os.path.join(self.cli_dir, "settings.json")
         runner.INSTRUCTIONS_FILE = os.path.join(self.state_dir, "gemini", "AGENTS.md")
         runner.RULES_DIR = os.path.join(self.state_dir, "gemini", "config", "rules")
         runner.TELEMETRY = runner.Telemetry(os.path.join(self.state_dir, "telemetry.db"))
         runner.EVENTS = runner.Events()
         runner.STORE = runner.Store()
+
         self.acp_calls = []
         self.acp_notifies = []
         fake_acp = runner.Acp(runner.STORE.on_notify, runner.STORE.on_request)
@@ -230,6 +236,17 @@ class _RunnerHTTPTestBase(unittest.TestCase):
         self.assertEqual(runner.STORE.acp_folder(None, "/repo/c"), "/repo/c")
         self.assertEqual(runner.STORE.acp_folder("unknown"), runner.HOME)
 
+    def test_image_meta_reads_size_and_orientation(self):
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 640, 480) + b"\x08\x02\x00\x00\x00"
+        meta = runner.image_meta(png)
+        self.assertEqual((meta["w"], meta["h"]), (640, 480))
+        self.assertEqual(len(meta["key"]), 24)
+        exif = b"Exif\0\0II*\0" + struct.pack("<IH", 8, 1) + struct.pack("<HHIHH", 0x0112, 3, 1, 6, 0) + b"\0" * 4
+        jpeg = (b"\xff\xd8\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif +
+                b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, 300, 400, 3) + b"\0" * 3 + b"\xff\xd9")
+        self.assertEqual(runner.image_size(jpeg), (300, 400))
+        self.assertIsNone(runner.image_size(b"not an image"))
+
     def test_local_file_reads_text_by_path(self):
         path = os.path.join(self.tmp.name, "rules dir", "style.md")
         os.makedirs(os.path.dirname(path))
@@ -247,8 +264,20 @@ class _RunnerHTTPTestBase(unittest.TestCase):
         self.assertEqual(status, 404)
         with open(path, "wb") as f:
             f.write(b"\x00\x01binary")
-        status, _, _ = self.request("GET", "/v1/file?path=" + quote(path))
-        self.assertEqual(status, 400)
+        status, _, data = self.request("GET", "/v1/file?path=" + quote(path))
+        self.assertEqual(status, 200)
+        body = json.loads(data)
+        self.assertTrue(body["binary"])
+        self.assertEqual(body["text"], "")
+        self.assertEqual(body["size"], 8)
+        png = os.path.join(self.tmp.name, "draft.png")
+        with open(png, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n\x00\x00")
+        body = json.loads(self.request("GET", "/v1/file?path=" + quote(png))[2])
+        self.assertEqual(body["mime"], "image/png")
+        status, headers, data = self.request("GET", "/v1/fs" + quote(png))
+        self.assertEqual(headers.get("Content-Type"), "image/png")
+        self.assertTrue(data.startswith(b"\x89PNG"))
 
     def test_fs_serves_files_by_path(self):
         site = os.path.join(self.tmp.name, "my site")
@@ -352,71 +381,162 @@ class _RunnerHTTPTestBase(unittest.TestCase):
         return runner.STORE.get(sid, "app")
 
 
-class AuthAndReadOnlyTest(_RunnerHTTPTestBase):
-    def test_read_only_state_is_a_temporary_copy(self):
-        with tempfile.TemporaryDirectory() as live:
-            with open(os.path.join(live, "organize.json"), "w") as f:
-                f.write('{"sections": ["Mine"]}')
-            with mock.patch.object(runner, "DEFAULT_STATE", live), mock.patch.object(runner, "NO_AGY", True), \
-                    mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("RUNNER_STATE", None)
-                snap = runner.state_dir()
-                try:
-                    self.assertNotEqual(os.path.realpath(snap), os.path.realpath(live))
-                    with open(os.path.join(snap, "organize.json")) as f:
-                        self.assertEqual(json.load(f), {"sections": ["Mine"]})
-                finally:
-                    import shutil
-                    shutil.rmtree(snap, ignore_errors=True)
-                os.environ["RUNNER_STATE"] = "~/elsewhere"
-                self.assertEqual(runner.state_dir(), os.path.expanduser("~/elsewhere"))
-            with mock.patch.object(runner, "DEFAULT_STATE", live), mock.patch.object(runner, "NO_AGY", False), \
-                    mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("RUNNER_STATE", None)
-                self.assertEqual(runner.state_dir(), live)
+class BoardAgentShapesTest(unittest.TestCase):
+    WAKE = ("# New board posts for you, lead. Answer on the board with the post tool; your final message goes to the user, not to the board.\n"
+            "channel: /lead\nhead: 18\nposts:\n  - seq: 17\n    channel: /lead\n    from: parser\n    ts: 2026-11-29 14:48\n"
+            '    text: "@lead 12+30 = 42 (re #16)"\n  - seq: 18\n    channel: /lead/x\n    from: tester\n    ts: 2026-11-29 14:49\n'
+            "    text: |-\n      @lead two lines\n\n      second: here\nmore: false")
 
-    def test_token_as_header_query_or_cookie(self):
-        with mock.patch.object(runner, "TOKEN", "s3cret"):
-            self.assertEqual(self.request("GET", "/v1/health")[0], 401)
-            self.assertEqual(self.request("GET", "/v1/health", headers={"Authorization": "Bearer nope"})[0], 401)
-            self.assertEqual(self.request("GET", "/v1/health?token=nope")[0], 401)
-            self.assertEqual(self.request("POST", "/v1/sections", body={"sections": ["A"]})[0], 401)
-            code, headers, _ = self.request("GET", "/v1/health", headers={"Authorization": "Bearer s3cret"})
-            self.assertEqual(code, 200)
-            self.assertNotIn("Set-Cookie", headers)
-            code, headers, _ = self.request("GET", "/v1/health?token=s3cret")
-            self.assertEqual(code, 200)
-            cookie = headers["Set-Cookie"]
-            self.assertTrue(cookie.startswith("agentix_token=s3cret;"), cookie)
-            self.assertIn("HttpOnly", cookie)
-            self.assertEqual(self.request("GET", "/v1/health", headers={"Cookie": "a=b; agentix_token=s3cret"})[0], 200)
-            self.assertEqual(self.request("GET", "/v1/health", headers={"Cookie": "agentix_token=nope"})[0], 401)
-        self.assertEqual(self.request("GET", "/v1/health")[0], 200)  # no token configured: open
+    def test_woken_input_becomes_messages_from_the_senders(self):
+        items = runner.board_input({"id": "s4", "kind": "user", "text": self.WAKE, "ts": 5, "ord": 16})
+        self.assertEqual([(i["id"], i["kind"], i["sender"], i["seq"], i["text"]) for i in items],
+                         [("s4", "inbox", "parser", 17, "@lead 12+30 = 42 (re #16)"),
+                          ("s4p1", "inbox", "tester", 18, "@lead two lines\n\nsecond: here")])
+        first = runner.board_input({"id": "s0", "kind": "user", "text": "do it\n\n<agentix-instructions>\nYou are lead\n</agentix-instructions>"})
+        self.assertEqual(first, [{"id": "s0", "kind": "user", "text": "do it"}])
+        hooked = runner.board_input({"id": "s0", "kind": "user", "text": "do it\n\n<mcp-instructions>\n## agentix\nYou are lead\n</mcp-instructions>"})
+        self.assertEqual(hooked, [{"id": "s0", "kind": "user", "text": "do it"}])
+        # swarmd names every post of a wake by its channel (ref: channel#n).
+        woken = ("# New board posts for you, lead. Answer on the board with the post tool; your final message goes to the user, not to the board.\n"
+                 "posts:\n  - ref: work#1384\n    from: worker-a\n    ts: 2026-11-30 09:26\n"
+                 '    title: "Finish batch 603"\n    text: |-\n      @lead 清零\n\n      细节\n'
+                 "  - ref: docs#3\n    from: docs-watch\n    ts: 2026-11-30 09:27\n    text: \"@lead ok\"\nmore: false")
+        items = runner.board_input({"id": "s9", "kind": "user", "text": woken, "ts": 5, "ord": 16})
+        self.assertEqual([(i["kind"], i["sender"], i["seq"], i.get("title"), i["text"]) for i in items],
+                         [("inbox", "worker-a", 1384, "Finish batch 603", "@lead 清零\n\n细节"),
+                          ("inbox", "docs-watch", 3, None, "@lead ok")])
+        plain = {"id": "s1", "kind": "user", "text": "hello"}
+        self.assertIs(runner.board_input(plain)[0], plain)
 
-    def test_read_only_runner_refuses_what_drives_agents_or_writes_outside_state(self):
-        s = self._create_cli_session("ro-1", [(0, 14, 3, _make_user_step(text="start"))])
-        s.read_db()
-        with mock.patch.object(runner, "NO_AGY", True):
-            for method, path, body in (("POST", "/v1/sessions", {"text": "hi"}),
-                                       ("POST", "/v1/sessions/ro-1/messages", {"text": "hi"}),
-                                       ("POST", "/v1/sessions/ro-1/cancel", {}),
-                                       ("POST", "/v1/settings", {"agentMode": "auto"}),
-                                       ("POST", "/v1/instructions", {"text": "x"}),
-                                       ("POST", "/v1/rules/style", {"body": "x", "create": True}),
-                                       ("POST", "/v1/plugins/some", {"enabled": True}),
-                                       ("DELETE", "/v1/rules/style", None)):
-                self.assertEqual(self.request(method, path, body=body)[0], 409, path)
-            self.assertEqual(self.request("POST", "/v1/sections", body={"sections": ["A"]})[0], 200)
-            self.assertEqual(self.request("POST", "/v1/sessions/ro-1/read", body={})[0], 200)
-            self.assertEqual(self.request("GET", "/v1/sessions")[0], 200)
-            pool = runner.AcpPool(runner.STORE.on_notify, runner.STORE.on_request)
-            with self.assertRaises(runner.AcpError):
-                pool.get("/tmp")
-            with self.assertRaises(runner.AcpError):
-                runner.ClaudePool().get()
+    MD_WAKE = ("New posts for you on the board, lead. Answer on the board with the post tool; your final message goes to the user, not to the board.\n\n"
+               "## work#1384 Finish batch 603\nFrom worker-a to lead, 2026-11-30 09:26\n\n"
+               "清零\n\n## 细节\n- a: b\n\n"
+               "## docs#3\nFrom docs-watch, 2026-11-30 09:27\n\n@lead ok\n\n"
+               "More posts came than fit here: read their channels for the rest.")
+
+    def test_markdown_wake_becomes_messages_from_the_senders(self):
+        items = runner.board_input({"id": "s9", "kind": "user", "text": self.MD_WAKE, "ts": 5, "ord": 16})
+        self.assertEqual([(i["id"], i["sender"], i["seq"], i.get("title"), i["text"]) for i in items],
+                         [("s9", "worker-a", 1384, "Finish batch 603", "清零\n\n## 细节\n- a: b"),
+                          ("s9p1", "docs-watch", 3, None, "@lead ok")])
+        read = ("# login-timeout\n\nAll 2 posts.\n\n## #1 排查\nFrom lead to parser, 2026-11-30 16:06\n\nFind it.\n\n"
+                "## #2 根因\nFrom parser to lead, 2026-11-30 16:08\n\nPool is 4.\n\nMore posts follow: read again with since=2.")
+        shown = runner.claude_tool("mcp__agentix__read", {}, 3, read)
+        self.assertEqual([(p["seq"], p["agent"], p["title"], p["text"]) for p in shown["posts"]],
+                         [(1, "lead", "排查", "Find it."), (2, "parser", "根因", "Pool is 4.")])
+        spawned = runner.claude_tool("mcp__agentix__spawn", {"id": "parser", "brief": "b"}, 3,
+                                     "The id parser was taken, so its id is parser-2. Started parser-2 on mac:~/w with claude-code/opus. Its brief is x#1. It is working on it now.")
+        self.assertEqual(spawned["member"], "parser-2")
+
+    def test_wake_posts_say_what_started_the_turn(self):
+        text = ("New posts for you on the board, lead. Answer on the board with the post tool; your final message goes to the user, not to the board.\n\n"
+                "## #6 检查 build 353\nFrom lead to lead, 2026-12-02 09:00\n\nlook at the review\n\n"
+                "## jobs#9 tester 的回合失败\nFrom agentix to lead, 2026-12-02 09:31\n\ntester's turn failed and what it was given was not resent: timeout\n\n"
+                "## jobs#10 done\nFrom tester to lead, tester, 2026-12-02 09:32\n\nok\n\n"
+                "## app-bugs#3 App bug：输入框\nFrom agentix to lead, 2026-12-02 09:40\n\n输入框下沉\n\n"
+                "## jobs#11 note\nFrom agentix to lead, 2026-12-02 09:41\n\nsomething else")
+        items = runner.board_input({"id": "s2", "kind": "user", "text": text, "ts": 5, "ord": 8})
+        self.assertEqual([(i["sender"], i.get("channel"), i.get("source"), i.get("about")) for i in items],
+                         [("lead", None, "wake", None), ("agentix", "jobs", None, None), ("tester", "jobs", None, None),
+                          ("agentix", "app-bugs", None, None), ("agentix", "jobs", None, None)])
+        brief = runner.board_input({"id": "s0", "kind": "user", "text": text, "by": "brief"})
+        self.assertEqual([i.get("brief") for i in brief], [True, None, None, None, None])
+
+    def test_board_tools_are_drawn_as_the_swarm_tools(self):
+        spawn = runner.claude_tool("mcp__agentix__spawn", {"name": "parser", "brief": "parse it"}, 3, "name: parser-2\nstate: idle")
+        self.assertEqual((spawn["name"], spawn["member"], spawn["post"], spawn["done"]), ("swarm", "parser-2", "parse it", "Start @parser-2"))
+        post = runner.claude_tool("mcp__agentix__post", {"text": "@lead done"}, 3, "seq: 9")
+        self.assertEqual((post["name"], post["post"], post["done"]), ("post_message", "@lead done", "Post to @lead done"))
+        # A post's title and a spawned agent's brief title are the one line the app shows.
+        titled = runner.claude_tool("mcp__agentix__post", {"title": "解析完成", "text": "@lead done, see a.txt"}, 3, "seq: 10")
+        self.assertEqual((titled["title"], titled["done"]), ("解析完成", "Post to @lead 解析完成"))
+        spawned = runner.claude_tool("mcp__agentix__spawn", {"id": "lexer", "brief_title": "切分词法", "brief": "lex it"}, 3, "id: lexer\nstate: idle")
+        self.assertEqual((spawned["member"], spawned["title"], spawned["post"]), ("lexer", "切分词法", "lex it"))
+        read = runner.claude_tool("mcp__agentix__read", {}, 3, self.WAKE.split("\n", 1)[1])
+        self.assertEqual((read["name"], [(p["seq"], p["agent"]) for p in read["posts"]]), ("read_board", [(17, "parser"), (18, "tester")]))
+        self.assertEqual(runner.board_call("mcp_agentix_80ae67c1_wait", {"since": 17})[1:], ("swarm_wait", {"since": 17}))
+        self.assertEqual(runner.board_call("call_mcp_tool", {"ServerName": "agentix_4a8bc82f", "ToolName": "agents", "Arguments": "{}"})[1], "swarm")
+        self.assertIsNone(runner.board_call("mcp__things__things_overview", {}))
+        progress = runner.claude_tool("mcp__agentix__progress", {"groups": [{"title": "ship it", "steps": []}]}, 3, "groups:")
+        self.assertEqual((progress["name"], progress["done"]), ("swarm", "Update progress ship it"))
+        seen = runner.claude_tool("mcp__agentix__read_conversation", {"agent": "parser"}, 3, "")
+        self.assertEqual(seen["done"], "Read conversation @parser")
+        # The board as a claude.ai connector is the same board.
+        step = runner.claude_tool("mcp__claude_ai_agentix__progress_step", {"step": "ime", "status": "working"}, 3, "ok")
+        self.assertEqual((step["name"], step["done"]), ("swarm", "Update progress"))
+
+    def test_a_call_claude_code_refused_says_why(self):
+        wrong = runner.claude_tool("mcp__claude_ai_hosts__progress_step", {"step": "ime"}, 7,
+                                   "<tool_use_error>Error: No such tool available: mcp__claude_ai_hosts__progress_step</tool_use_error>")
+        self.assertEqual((wrong["status"], wrong["detail"]), ("failed", "no such tool"))
+
+    def test_a_claude_tool_call_is_found_in_its_transcript(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(runner, "CLAUDE_PROJECTS", d):
+            os.makedirs(os.path.join(d, "-x"))
+            with open(os.path.join(d, "-x", "11111111-2222-3333-4444-555555555555.jsonl"), "w") as f:
+                f.write('{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_abc"}]}}\n')
+            self.assertEqual(runner.claude_session_of("toolu_abc"), "11111111-2222-3333-4444-555555555555")
+            self.assertIsNone(runner.claude_session_of("toolu_other"))
+            # A conversation the scan has not taken in yet is still named by its transcript.
+            store = runner.Store.__new__(runner.Store)
+            store.sessions, store.board = {}, {}
+            self.assertEqual(store.whose(tool_use_id="toolu_abc"),
+                             {"session_id": "11111111-2222-3333-4444-555555555555", "engine": "claude-code", "agent": None})
+            self.assertEqual(store.whose(tool_use_id="toolu_other"), {})
+
+    def test_a_board_call_shows_the_arguments_the_agent_gave(self):
+        self.assertEqual(runner.board_args("mcp_agentix_b9e40f5a_agents", {"channel": "/", "toolSummary": "x"}), ("agents", {"channel": "/"}))
+        self.assertEqual(runner.board_args("call_mcp_tool", {"ServerName": "agentix_1", "ToolName": "agents", "Arguments": '{"channel": "/"}'}),
+                         ("agents", {"channel": "/"}))
+        seen = runner.claude_tool("mcp__agentix__agents", {"channel": "/"}, 3, "agents: {}")
+        self.assertEqual((seen["name"], json.loads(seen["args"])), ("swarm", {"channel": "/"}))
+
+    def test_an_at_name_of_a_group_member_links_to_its_conversation(self):
+        with mock.patch.object(runner.STORE, "board_names", {"parser": "c-1"}):
+            text = runner.board_links("@parser is done, @nobody is not; see [parser](conversation://parser), a@parser, `@parser`")
+        self.assertEqual(text, "[parser](conversation://c-1) is done, @nobody is not; see [parser](conversation://c-1), a@parser, `@parser`")
+
+    def test_any_agent_named_with_an_at_links_under_its_display_name(self):
+        with mock.patch.object(runner.STORE, "board_names", {}), mock.patch.object(runner.STORE, "board_labels", {}), \
+                mock.patch.object(runner.STORE, "board", {}), mock.patch.object(runner, "_atomic_write_json"):
+            runner.STORE.board_directory({"agents": {"kenil": {"session": "c-9", "label": "Infra"}, "rukut": {"session": "c-3"}}})
+            text = runner.board_links("ask @kenil and @rukut")
+        self.assertEqual(text, "ask [Infra](conversation://c-9) and [rukut](conversation://c-3)")
+
+    def test_a_notification_names_agents_by_their_names(self):
+        with mock.patch.object(runner.STORE, "board_names", {"kenil": "c-9"}), mock.patch.object(runner.STORE, "board_labels", {"kenil": "Infra"}):
+            self.assertEqual(runner.clean_notification_text("ask @kenil, also `@kenil`, not `@types/node` or `ask @kenil`"), "ask Infra, also Infra, not @types/node or ask @kenil")
+
+    def test_an_agent_written_as_code_stays_literal(self):
+        with mock.patch.object(runner.STORE, "board_names", {"lead": "c-7"}), mock.patch.object(runner.STORE, "board_labels", {}):
+            text = runner.board_links("回帖 @lead，`@lead` 和 `ask @lead` 不动\n```\n@lead\n```")
+        self.assertEqual(text, "回帖 [lead](conversation://c-7)，`@lead` 和 `ask @lead` 不动\n```\n@lead\n```")
 
 
-class SidebarListTest(_RunnerHTTPTestBase):
+class SidebarListTest(_SwarmdHTTPTestBase):
+    def test_a_board_group_from_the_hub_shows_as_the_leads_swarm(self):
+        t0 = int(time.time())
+        lead, worker = "board-lead-1", "board-worker-1"
+        for sid in (lead, worker):
+            self._create_cli_session(sid, [(0, 14, 3, _make_user_step(sid, ts=t0 - 30))]).read_db()
+        group = {"session": lead, "title": "Ship", "model": "m",
+                 "members": [{"name": "parser", "display_name": "Parser", "brief_title": "解析输入", "session": worker, "model": "m"}],
+                 "posts": [{"seq": 4, "agent": "coordinator", "title": "解析输入", "text": "@parser parse it", "time": "2026-11-29T06:00:00.000Z"}]}
+        self.assertEqual(self.request("POST", "/v1/board", body=group)[0], 200)
+        runner.STORE.scan()
+        detail = runner.STORE.swarm_detail(lead)
+        self.assertEqual([(m["name"], m["conversation"], m["display_name"], m["brief_title"]) for m in detail["members"]],
+                         [("parser", worker, "Parser", "解析输入")])
+        self.assertEqual(runner.STORE.sessions[worker].title, "Parser")  # its board name, as the app's Member.label
+        self.assertEqual(detail["board"][0]["title"], "解析输入")
+        self.assertEqual((detail["board"][0]["text"], detail["plan"]), ("@parser parse it", None))
+        self.assertNotIn(worker, [x["id"] for x in json.loads(self.request("GET", "/v1/sessions")[2])["sessions"]])
+        progress = {"updated": t0, "groups": [{"title": "Ship", "steps": [{"id": "1", "title": "Parse", "status": "working", "involved": ["parser"],
+                                                                        "count": {"current": 3, "total": 10, "unit": "files"}, "updated": t0}]}]}
+        self.assertEqual(self.request("POST", "/v1/progress", body={"session": lead, "progress": progress})[0], 200)
+        self.assertEqual(runner.STORE.swarm_detail(lead)["progress"], progress)
+        self.assertEqual(json.loads(self.request("GET", "/v1/sessions/%s" % lead)[2])["session"]["progress"], progress)
+
     def test_pinned_chats_keep_pin_order_when_messages_arrive(self):
         t0 = int(time.time())
         a, b, c = "pin-a", "pin-b", "pin-c"
@@ -441,6 +561,9 @@ class SidebarListTest(_RunnerHTTPTestBase):
         # A pin an older app sent as `true` gets a time once, keeping the place it had, and keeps it after.
         self.assertEqual(self.request("POST", f"/v1/sessions/{c}/organize", body={"pinned": True})[0], 200)
         self.assertEqual(order()[:2], [c, b])
+        self.assertEqual(runner.STORE.org["sessions"][c]["pinned"], 1.0)
+        # Pinning again (an agent's update) keeps its place in pin order.
+        self.assertEqual(self.request("POST", f"/v1/sessions/{c}/organize", body={"pinned": 1795000009.0})[0], 200)
         self.assertEqual(runner.STORE.org["sessions"][c]["pinned"], 1.0)
         self._create_cli_session(a, [(0, 14, 3, _make_user_step(a, ts=t0 - 300)),
                                      (1, 14, 3, _make_user_step("later", ts=t0 + 5))]).read_db()
@@ -479,8 +602,156 @@ class SidebarListTest(_RunnerHTTPTestBase):
         listing = json.loads(self.request("GET", "/v1/sessions")[2])
         self.assertEqual(next(x for x in listing["sessions"] if x["id"] == coord)["pinned_workers"], [])
 
+    def test_archive_clears_pin_and_blocks_pinning(self):
+        t0 = int(time.time())
+        coord, worker, top, pbtxt_top = "ap-coord-1", "ap-worker-1", "ap-top-1", "ap-pbtxt-1"
+        for sid in (coord, worker, top, pbtxt_top):
+            self._create_cli_session(sid, [(0, 14, 3, _make_user_step(sid, ts=t0 - 30))]).read_db()
+        swarm_dir = os.path.join(self.cli_dir, "brain", coord, ".system_generated", "swarm")
+        os.makedirs(swarm_dir, exist_ok=True)
+        with open(os.path.join(swarm_dir, "members.json"), "w") as f:
+            json.dump({"title": "S", "members": {"w": {"conversation_id": worker, "phase": "RUNNING"}}}, f)
+        # Simulate an agy annotation that has both archived: true and pinned: true on disk.
+        ann_dir = os.path.join(self.cli_dir, "annotations")
+        os.makedirs(ann_dir, exist_ok=True)
+        with open(os.path.join(ann_dir, f"{pbtxt_top}.pbtxt"), "w") as f:
+            f.write("archived: true\npinned: true\n")
+        runner.STORE.catalog()
+        runner.STORE.scan()
 
-class DefaultModelTest(_RunnerHTTPTestBase):
+        # Legacy agy archived+pinned is cleaned on scan and stays unpinned after unarchive.
+        listing = json.loads(self.request("GET", "/v1/sessions")[2])
+        pb_row = next(x for x in listing["archived"] if x["id"] == pbtxt_top)
+        self.assertFalse(pb_row["pinned"])
+        self.assertEqual(self.request("POST", f"/v1/sessions/{pbtxt_top}/organize", body={"archived": False})[0], 200)
+        listing = json.loads(self.request("GET", "/v1/sessions")[2])
+        pb_row = next(x for x in listing["sessions"] if x["id"] == pbtxt_top)
+        self.assertFalse(pb_row["pinned"])
+
+        # Archiving a pinned top-level chat unpins it; pinning while archived is ignored; unarchiving does not re-pin.
+        self.assertEqual(self.request("POST", f"/v1/sessions/{top}/organize", body={"pinned": 1795000001.0})[0], 200)
+        self.assertEqual(self.request("POST", f"/v1/sessions/{top}/organize", body={"archived": True})[0], 200)
+        listing = json.loads(self.request("GET", "/v1/sessions")[2])
+        self.assertFalse(next(x for x in listing["archived"] if x["id"] == top)["pinned"])
+        self.assertNotIn("pinned", runner.STORE.org["sessions"].get(top, {}))
+        self.assertEqual(self.request("POST", f"/v1/sessions/{top}/organize", body={"pinned": 1795000009.0})[0], 200)
+        self.assertNotIn("pinned", runner.STORE.org["sessions"].get(top, {}))
+        self.assertEqual(self.request("POST", f"/v1/sessions/{top}/organize", body={"archived": False})[0], 200)
+        listing = json.loads(self.request("GET", "/v1/sessions")[2])
+        self.assertFalse(next(x for x in listing["sessions"] if x["id"] == top)["pinned"])
+
+        # Archiving a pinned worker clears its pin and removes it from pinned_workers; unarchiving does not re-pin.
+        self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"pinned": 1795000002.0})[0], 200)
+        listing = json.loads(self.request("GET", "/v1/sessions")[2])
+        self.assertEqual([w["id"] for w in next(x for x in listing["sessions"] if x["id"] == coord)["pinned_workers"]], [worker])
+        self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"archived": True})[0], 200)
+        listing = json.loads(self.request("GET", "/v1/sessions")[2])
+        self.assertEqual(next(x for x in listing["sessions"] if x["id"] == coord)["pinned_workers"], [])
+        self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"pinned": 1795000009.0})[0], 200)
+        self.assertNotIn("pinned", runner.STORE.org["sessions"].get(worker, {}))
+        self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"archived": False})[0], 200)
+        listing = json.loads(self.request("GET", "/v1/sessions")[2])
+        self.assertEqual(next(x for x in listing["sessions"] if x["id"] == coord)["pinned_workers"], [])
+
+    def test_archive_while_busy_defers_until_turn_ends(self):
+        t0 = int(time.time())
+        sid = "defer-top-1"
+        s = self._create_cli_session(sid, [(0, 14, 3, _make_user_step("hi", ts=t0 - 120)),
+                                           (1, 15, 3, _make_planner_step(answer="done", ts=t0 - 110))])
+        s.read_db()
+        runner.STORE.scan()
+        self.assertEqual(self.request("POST", f"/v1/sessions/{sid}/organize", body={"pinned": 1795000001.0})[0], 200)
+        # Simulate an active turn: archiving defers without unpinning or cancelling.
+        s.turn = True
+        code, _, raw = self.request("POST", f"/v1/sessions/{sid}/organize", body={"archived": True, "pinned": False})
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw).get("archive_pending"))
+        self.assertFalse(s.archived)
+        self.assertIn(sid, runner.STORE.archive_pending)
+        self.assertTrue(runner.STORE.org["sessions"][sid].get("pinned"))
+        # Flush while still busy keeps it active.
+        runner.STORE.flush_pending_archives()
+        self.assertFalse(s.archived)
+        # Explicit unarchive cancels pending archive.
+        self.assertEqual(self.request("POST", f"/v1/sessions/{sid}/organize", body={"archived": False})[0], 200)
+        self.assertNotIn(sid, runner.STORE.archive_pending)
+        # Sending a new message while pending archive also cancels it.
+        self.assertEqual(self.request("POST", f"/v1/sessions/{sid}/organize", body={"archived": True, "pinned": False})[0], 200)
+        self.assertIn(sid, runner.STORE.archive_pending)
+        self.assertEqual(self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "wait, one more"})[0], 202)
+        self.assertNotIn(sid, runner.STORE.archive_pending)
+        s.pending.clear()
+        s.queue.clear()
+        # Re-request archive while busy; once turn ends, flush archives and unpins it.
+        s.turn = True
+        self.assertEqual(self.request("POST", f"/v1/sessions/{sid}/organize", body={"archived": True, "pinned": False})[0], 200)
+        s.turn = False
+        runner.STORE.flush_pending_archives()
+        self.assertTrue(s.archived)
+        self.assertNotIn("pinned", runner.STORE.org["sessions"].get(sid, {}))
+        self.assertNotIn(sid, runner.STORE.archive_pending)
+
+
+class SubagentMemberTest(_SwarmdHTTPTestBase):
+    def test_subagents_are_named_by_role_not_type(self):
+        """agy's invoke_subagent children all have agent_name `self` or `research`; the map and the
+        senders of their reports use the role the parent gave each one, and equal roles stay apart."""
+        t0 = int(time.time())
+        lead, kids = "sub-lead", ["sub-a", "sub-b", "sub-c"]
+        for sid in [lead] + kids:
+            self._create_cli_session(sid, [(0, 14, 3, _make_user_step(sid, ts=t0 - 30))]).read_db()
+        roles = {"sub-a": "Backend Perf Engineer", "sub-b": "WebView Perf Engineer", "sub-c": "WebView Perf Engineer"}
+        con = sqlite3.connect(os.path.join(self.cli_dir, "conversation_summaries.db"))
+        con.execute("create table conversation_summaries (conversation_id text primary key, title text, workspace_uris text,"
+                    " agent_name text, parent_conversation_id text, step_count integer, app_data_dir text, raw_summary blob)")
+        for sid in kids:
+            raw = _pb_bytes(17, _pb_bytes(8, _pb_bytes(1, "self") + _pb_bytes(2, roles[sid])))
+            con.execute("insert into conversation_summaries values (?, '', '[]', 'self', ?, 1, '', ?)", (sid, lead, raw))
+        con.commit()
+        con.close()
+        runner.STORE.catalog()
+        for sid in kids:
+            runner.STORE.get(sid).turn = True
+        members = runner.STORE.swarm_detail(lead)["members"]
+        names = sorted(m["name"] for m in members)
+        self.assertEqual(names, ["Backend Perf Engineer", "WebView Perf Engineer", "WebView Perf Engineer 2"])
+        self.assertEqual({(m["kind"], m["parent"]) for m in members}, {("subagent", "coordinator")})
+        self.assertEqual(runner.STORE.get("sub-a").title, "Backend Perf Engineer")
+        sub = runner.STORE.get("sub-a")
+        self.assertTrue(sub.summary()["subagent"])
+        self.assertFalse(sub.state()["can_send"])
+        self.assertFalse(runner.STORE.get(lead).summary()["subagent"])
+
+    def test_a_finished_subagent_leaves_the_members(self):
+        """A subagent belongs to its parent's tool call: once that call is over it is no member at all."""
+        t0 = int(time.time())
+        lead, kid = "fin-lead", "fin-kid"
+        self._create_cli_session(lead, [(0, 14, 3, _make_user_step(lead, ts=t0 - 3600))]).read_db()
+        self._create_cli_session(kid, [(0, 14, 3, _make_user_step(kid, ts=t0 - 3600)),
+                                       (1, 15, 3, _make_planner_step(answer="done", ts=t0 - 3500))]).read_db()
+        con = sqlite3.connect(os.path.join(self.cli_dir, "conversation_summaries.db"))
+        con.execute("create table conversation_summaries (conversation_id text primary key, title text, workspace_uris text,"
+                    " agent_name text, parent_conversation_id text, step_count integer, app_data_dir text, raw_summary blob)")
+        con.execute("insert into conversation_summaries values (?, 'Checker', '[]', 'self', ?, 1, '', NULL)", (kid, lead))
+        con.commit()
+        con.close()
+        runner.STORE.catalog()
+        self.assertEqual(runner.STORE.swarm_detail(lead)["members"], [])
+        self.assertEqual(runner.STORE.swarm_counts(lead), (0, 0))
+        self.assertEqual(runner.STORE.pinned_workers(lead), [])
+
+
+class PendingWakeTest(_SwarmdHTTPTestBase):
+    def test_a_wake_sent_from_here_shows_as_messages_from_the_senders(self):
+        s = self._create_cli_session("lead-1", [(0, 14, 3, _make_user_step(text="start"))])
+        s.pending.append({"id": "live7", "ord": 2050000007, "kind": "user", "text": BoardAgentShapesTest.WAKE,
+                          "ts": runner.now(), "live": True, "base": s.user_steps})
+        s.turn = True
+        got = [(i["id"], i["kind"], i.get("sender")) for i in s.items() if i["id"].startswith("live7")]
+        self.assertEqual(got, [("live7", "inbox", "parser"), ("live7p1", "inbox", "tester")])
+
+
+class DefaultModelTest(_SwarmdHTTPTestBase):
     def _new(self, model):
         calls = []
 
@@ -502,13 +773,39 @@ class DefaultModelTest(_RunnerHTTPTestBase):
         self.assertEqual(set_to, ["m-medium"])
         self.assertEqual(s.model, "m-medium")
 
+    def test_missing_folder_is_refused_before_agy(self):
+        calls = []
+        runner.ACP.call = lambda method, params, timeout=None: calls.append(method) or {}
+        with self.assertRaises(ValueError):
+            runner.STORE.new_session("hi", "/nonexistent-folder-for-test")
+        self.assertEqual(calls, [])
+
     def test_explicit_model_wins(self):
         s, set_to = self._new("m-high")
         self.assertEqual(set_to, [])
         self.assertEqual(s.model, "m-high")
 
 
-class RunnerMediaTest(_RunnerHTTPTestBase):
+class ClaudeBypassTest(_SwarmdHTTPTestBase):
+    def test_new_claude_session_starts_in_bypass(self):
+        calls = []
+
+        class Pool:
+            def call(self, method, params, timeout=None):
+                calls.append((method, params))
+                return {"sessionId": "cc-new"} if method == "session/new" else {}
+
+        orig = runner.CLAUDE.get
+        runner.CLAUDE.get = lambda: Pool()
+        try:
+            runner.STORE.new_claude_session("", runner.HOME, agent="probe")
+        finally:
+            runner.CLAUDE.get = orig
+        new = [p for m, p in calls if m == "session/new"]
+        self.assertEqual(new[0]["configOptions"], [{"configId": "mode", "value": "bypassPermissions"}])
+
+
+class SwarmdMediaTest(_SwarmdHTTPTestBase):
     def test_cli_media_decode_and_serve_and_fallback(self):
         sid = "cli-sess-1"
         png_disk = _make_png((10, 200, 30))
@@ -543,6 +840,9 @@ class RunnerMediaTest(_RunnerHTTPTestBase):
                     "mime": "image/png",
                     "url": f"/v1/sessions/{sid}/media/s6/0",
                     "thumbUrl": f"/v1/sessions/{sid}/media/s6/0?thumb=1",
+                    "key": it["media"][0]["key"],
+                    "w": 4,
+                    "h": 4,
                 }
             ],
         )
@@ -706,13 +1006,15 @@ class RunnerMediaTest(_RunnerHTTPTestBase):
         self.assertIn("immutable", h1.get("Cache-Control", ""))
         self.assertNotIn("Content-Encoding", h1)
 
-        # Prompt has 2 ACP image blocks + 1 text block for non-image file
+        # Prompt has the sent-at line, 2 ACP image blocks + 1 text block for non-image file
         prompt = s.sent[item["id"]]
+        self.assertTrue(prompt[0]["text"].startswith("<sent-at>"))
+        prompt = prompt[1:]
         self.assertEqual(len(prompt), 3)
         self.assertEqual(prompt[0]["type"], "image")
         self.assertEqual(prompt[1]["type"], "image")
         self.assertEqual(prompt[2]["type"], "text")
-        self.assertIn("Attachment notes.txt is saved at", prompt[2]["text"])
+        self.assertIn("附件 notes.txt 已保存在", prompt[2]["text"])
 
         # Simulate _prompt dispatching the queued item and agy writing step_type=14 into .db
         # -> live item drops and s0 takes over seamlessly
@@ -958,6 +1260,185 @@ class RunnerMediaTest(_RunnerHTTPTestBase):
         self.assertEqual([i["id"] for i in items], ["s0", "s1"])
         self.assertEqual(items[1]["media"][0]["url"], f"/v1/sessions/{sid}/media/s1/0")
 
+    def test_queued_message_drains_when_agy_turn_answers_with_open_prompt(self):
+        # When an agy conversation has an armed schedule or background task, session/prompt stays open
+        # after the agent finishes answering. A queued message must still be dispatched once the turn
+        # becomes answered, without cancelling the schedule, and even if an earlier overlapping prompt
+        # already returned while inflight stayed > 0.
+        sid = "cli-queue-answered-1"
+        s = self._create_cli_session(sid, [])
+        s.loaded = True
+
+        started = threading.Event()
+        release = threading.Event()
+        prompts_seen = []
+
+        def hanging_call(method, params, timeout=600, ready=True):
+            if method == "session/prompt":
+                prompts_seen.append(params["prompt"])
+                if len(prompts_seen) == 1:
+                    started.set()
+                    release.wait(timeout=5)
+                return {"stopReason": "end_turn"}
+            return {}
+
+        runner.ACP.call = hanging_call
+
+        # 1. Start turn 1 (session/prompt stays open, mimicking an armed schedule).
+        c1, _, _ = self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "first"})
+        self.assertEqual(c1, 202)
+        self.assertTrue(started.wait(timeout=3))
+
+        # 2. Queue a message with invert=True while turn 1 is busy.
+        c2, _, r2 = self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "queued follow-up", "invert": True})
+        self.assertEqual(c2, 202)
+        live_q = json.loads(r2)["item"]
+        self.assertTrue(live_q.get("queued"))
+
+        # Turn 1 is still busy (just wrote reply < ANSWERED_AFTER ago): must NOT drain yet.
+        s.user_steps = 1
+        s.last_step = (15, 3, None)
+        s.updated = time.time()
+        runner.STORE.drain_idle_queues()
+        self.assertEqual(len(prompts_seen), 1)
+        self.assertEqual(len(s.queue), 1)
+
+        # Turn 1 has stood answered for >= ANSWERED_AFTER -> drain_idle_queues dispatches without cancel.
+        s.updated = time.time() - runner.ANSWERED_AFTER - 2
+        self.assertTrue(s.answered)
+        self.assertFalse(s.busy)
+        runner.STORE.drain_idle_queues()
+        # Immediately after dequeueing, the message is unqueued in s.pending so s.answered flips False.
+        self.assertFalse(s.answered)
+        self.assertTrue(s.busy)
+        self.assertEqual(len(s.queue), 0)
+
+        for _ in range(60):
+            if len(prompts_seen) >= 2:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(prompts_seen), 2)
+        self.assertIn("queued follow-up", prompts_seen[1][0]["text"])
+        self.assertNotIn("session/cancel", [m for m, _ in self.acp_notifies])
+        release.set()
+
+    def test_send_to_answered_open_prompt_does_not_queue_or_cancel(self):
+        # An agy conversation whose previous session/prompt never returned (schedule) is already idle
+        # once s.answered is True: even invert=True (or queue setting) sends right away without cancel.
+        sid = "cli-answered-direct-1"
+        s = self._create_cli_session(sid, [])
+        s.loaded = True
+        s.turn = True
+        s.inflight = 1
+        s.last_step = (15, 3, None)
+        s.updated = time.time() - runner.ANSWERED_AFTER - 5
+        self.assertTrue(s.answered)
+        self.assertFalse(s.busy)
+
+        code, _, raw = self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "new message", "invert": True})
+        self.assertEqual(code, 202)
+        item = json.loads(raw)["item"]
+        self.assertFalse(item.get("queued"))
+        self.assertNotIn("session/cancel", [m for m, _ in self.acp_notifies])
+        deadline = time.time() + 3
+        while time.time() < deadline and not any(m == "session/prompt" for m, _ in self.acp_calls):
+            time.sleep(0.05)
+        self.assertTrue(any(m == "session/prompt" for m, _ in self.acp_calls))
+
+    def test_two_explicitly_queued_messages_dispatch_one_by_one_and_meta_reports_steering(self):
+        # /v1/meta reports the current steering setting so the app predicts queue vs steer accurately.
+        code, _, raw = self.request("GET", "/v1/meta")
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(raw)["steering"])
+
+        sid = "cli-queue-fifo-1"
+        s = self._create_cli_session(sid, [])
+        s.loaded = True
+        started = threading.Event()
+        release = threading.Event()
+        prompts = []
+
+        def controlled(method, params, timeout=600, ready=True):
+            if method == "session/prompt":
+                prompts.append(params["prompt"][0]["text"])
+                if len(prompts) == 1:
+                    started.set()
+                    release.wait(timeout=5)
+                return {"stopReason": "end_turn"}
+            return {}
+
+        runner.ACP.call = controlled
+        self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "first"})
+        self.assertTrue(started.wait(timeout=3))
+        self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "q1", "invert": True})
+        self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "q2", "invert": True})
+        release.set()
+        for _ in range(80):
+            if len(prompts) >= 3 and not s.turn:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("q1", prompts[1])
+        self.assertNotIn("q2", prompts[1])
+        self.assertIn("q2", prompts[2])
+
+    def test_consecutive_steers_on_busy_session_never_mark_queued(self):
+        # Sending a second normal (steer) message while a turn is busy (e.g. Claude Code or non-native
+        # steer) cancels the running turn and holds the message briefly in s.queue until cancel returns,
+        # but must NOT mark it queued=True (otherwise the UI flashes it in the Queued tray then back
+        # into a blue bubble). Explicitly queueing (invert=True) still marks queued=True.
+        sid = "cli-steer-no-queue-1"
+        s = self._create_cli_session(sid, [])
+        s.loaded = True
+        started = threading.Event()
+        release = threading.Event()
+        prompts = []
+
+        def controlled(method, params, timeout=600, ready=True):
+            if method == "session/prompt":
+                prompts.append(params["prompt"][0]["text"])
+                if len(prompts) == 1:
+                    started.set()
+                    release.wait(timeout=5)
+                    return {"stopReason": "cancelled"}
+                return {"stopReason": "end_turn"}
+            return {}
+
+        runner.ACP.call = controlled
+        c1, _, _ = self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "first"})
+        self.assertEqual(c1, 202)
+        self.assertTrue(started.wait(timeout=3))
+
+        # Second normal steer message while turn 1 is still active: must NOT be marked queued.
+        c2, _, r2 = self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "second steer"})
+        self.assertEqual(c2, 202)
+        live2 = json.loads(r2)["item"]
+        self.assertFalse(live2.get("queued"))
+        self.assertIn("session/cancel", [m for m, _ in self.acp_notifies])
+
+        # Even if turn 1's user step lands in .db before cancel finishes, live2 stays visible in pending.
+        _write_db(s.db_path, [(0, 14, 3, _make_user_step(text="first"))])
+        s.db_stamp = None
+        _, _, raw = self.request("GET", f"/v1/sessions/{sid}")
+        items = json.loads(raw)["session"]["items"]
+        live2_item = next((i for i in items if i["id"] == live2["id"]), None)
+        self.assertIsNotNone(live2_item)
+        self.assertFalse(live2_item.get("queued"))
+
+        # Third message with invert=True (explicit queue) DOES mark queued=True.
+        c3, _, r3 = self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "third queued", "invert": True})
+        self.assertEqual(c3, 202)
+        self.assertTrue(json.loads(r3)["item"].get("queued"))
+
+        release.set()
+        for _ in range(80):
+            if len(prompts) >= 3 and not s.turn:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("second steer", prompts[1])
+        self.assertIn("third queued", prompts[2])
+
     def test_joining_a_swarm_loads_the_conversation_into_the_coordinators_process(self):
         # A chat loaded in its own folder's agy that joins a coordinator in another folder is served by
         # that folder's process from then on, which has never loaded it ("Session not found").
@@ -982,6 +1463,33 @@ class RunnerMediaTest(_RunnerHTTPTestBase):
             time.sleep(0.02)
         self.assertEqual([m for m, _ in self.acp_calls], ["session/load", "session/prompt"])
         self.assertTrue(s.loaded)
+
+    def test_user_messages_reach_the_agent_with_the_time_sent(self):
+        import time
+
+        s = self._create_cli_session("cli-sent-at-1", [])
+        sends = [({"text": "@parser 看一下"}, True), ({"text": "/swarm 修 bug"}, False),
+                 ({"text": "board says hi", "by": "board"}, False)]
+        for body, stamped in sends:
+            self.acp_calls.clear()
+            code, _, raw = self.request("POST", f"/v1/sessions/{s.id}/messages", body=body)
+            self.assertEqual(code, 202)
+            self.assertEqual(json.loads(raw)["item"]["text"], body["text"])  # the bubble has no time
+            for _ in range(100):
+                if any(m == "session/prompt" for m, _ in self.acp_calls):
+                    break
+                time.sleep(0.02)
+            prompt = next(p for m, p in self.acp_calls if m == "session/prompt")["prompt"]
+            text = prompt[0]["text"]
+            self.assertTrue(text.startswith(body["text"]))
+            self.assertEqual("<sent-at>" in text, stamped, text)
+            if stamped:
+                self.assertRegex(text, r"\n\n<sent-at>\d{4}-\d\d-\d\d \d\d:\d\d \(Asia/Shanghai\)</sent-at>$")
+                self.assertEqual(runner.strip_hidden_blocks(text), body["text"])
+            for _ in range(100):
+                if not s.turn:
+                    break
+                time.sleep(0.02)
 
     def test_send_returns_202_immediately_on_slow_ensure_loaded_and_handles_load_failure(self):
         import time
@@ -1052,7 +1560,7 @@ class RunnerMediaTest(_RunnerHTTPTestBase):
         self.assertTrue(fail_started.wait(timeout=2))
 
         # Queue a second message while ensure_loaded is blocked
-        c2, _, r2 = self.request("POST", f"/v1/sessions/{sid_fail}/messages", body={"text": "queued second"})
+        c2, _, r2 = self.request("POST", f"/v1/sessions/{sid_fail}/messages", body={"text": "queued second", "invert": True})
         self.assertEqual(c2, 202)
         self.assertTrue(json.loads(r2)["item"].get("queued"))
 
@@ -1446,13 +1954,67 @@ class CliHintTest(unittest.TestCase):
 
 
 class InboxSenderTest(unittest.TestCase):
-    def test_subagent_report_is_signed_by_its_member_name(self):
+    def test_subagent_report_is_signed_by_its_role(self):
         meta = _pb_bytes(1, _pb_varint(1, 1795916858))
-        note = _pb_bytes(2, _pb_bytes(1, "Message from Parser Fixer (self)") + _pb_bytes(10, _pb_bytes(1, "Fixed.")))
+        note = _pb_bytes(2, _pb_bytes(1, "Message from Infra DeepSeek Fixer (self)") + _pb_bytes(10, _pb_bytes(1, "Fixed.")))
         step = _pb_varint(1, 101) + _pb_varint(4, 3) + _pb_bytes(5, meta) + _pb_bytes(114, note)
         items = runner.step_items(3, 101, 3, step)
-        self.assertEqual([(i["kind"], i["sender"], i["text"]) for i in items], [("inbox", "self", "Fixed.")])
+        self.assertEqual([(i["kind"], i["sender"], i["text"]) for i in items], [("inbox", "Infra DeepSeek Fixer", "Fixed.")])
 
+    def test_agy_schedule_timer_and_cron_are_wakes_while_task_stays_note(self):
+        def mk101(title, body, ts=1795916858):
+            meta = _pb_bytes(1, _pb_varint(1, ts))
+            note = _pb_bytes(2, _pb_bytes(1, title) + _pb_bytes(10, _pb_bytes(1, body)))
+            return _pb_varint(1, 101) + _pb_varint(4, 3) + _pb_bytes(5, meta) + _pb_bytes(114, note)
+
+        timer = runner.step_items(4, 101, 3, mk101("1h 30m timer: Timer has expired", "> 08:42 续巡"))
+        self.assertEqual([(i["kind"], i.get("source")) for i in timer], [("wake", "timer")])
+
+        cron = runner.step_items(5, 101, 3, mk101("cron (every 15 minutes): Cron trigger #1", "> 巡检"))
+        self.assertEqual([(i["kind"], i.get("source")) for i in cron], [("wake", "timer")])
+
+        # A background command mentioning "Cron" in its summary must NOT be misread as a cron timer.
+        task = runner.step_items(6, 101, 3, mk101("Check Cron status finished", 'Task id "abc/task-6" finished with result:\n0'))
+        self.assertEqual([(i["kind"], i.get("source"), i["text"]) for i in task], [("note", None, "Check Cron status finished")])
+
+
+class IdleTaskWakeTest(_SwarmdHTTPTestBase):
+    def test_agy_background_task_waking_idle_turn_becomes_task_wake(self):
+        def mk101(title, body, ts):
+            meta = _pb_bytes(1, _pb_varint(1, ts))
+            note = _pb_bytes(2, _pb_bytes(1, title) + _pb_bytes(10, _pb_bytes(1, body)))
+            return _pb_varint(1, 101) + _pb_varint(4, 3) + _pb_bytes(5, meta) + _pb_bytes(114, note)
+
+        t0 = 1796200000
+        # Mid-turn task completion (after a tool step) stays a note; post-reply task completion
+        # (after an agent reply) wakes a new turn and becomes kind="wake", source="task".
+        s = self._create_cli_session("agy-task-wake", [
+            (0, 14, 3, _make_user_step(text="run checks", ts=t0)),
+            (1, 132, 3, _make_tool_step(summary="first", ts=t0 + 1)),
+            (2, 101, 3, mk101("First check finished", 'Task id "x/task-1" finished with result:\n0', ts=t0 + 2)),
+            (3, 15, 3, _make_planner_step(answer="Waiting for the long check.", ts=t0 + 3)),
+            (4, 101, 3, mk101("Long check finished", 'Task id "x/task-2" finished with result:\n0', ts=t0 + 600)),
+            (5, 15, 3, _make_planner_step(answer="Long check passed.", ts=t0 + 605)),
+        ])
+        s.apply_db(s.load_db())
+        by_id = {it["id"]: it for it in s.db_items}
+        self.assertEqual(by_id["s2"]["kind"], "note")
+        self.assertEqual((by_id["s4"]["kind"], by_id["s4"].get("source")), ("wake", "task"))
+
+
+
+class BoardChangeTest(unittest.TestCase):
+    def test_a_full_window_that_slides_is_an_append(self):
+        self.assertEqual(runner.board_change(["a", "b", "c"], ["b", "c", "d"]), ("append", 2))
+        self.assertEqual(runner.board_change(["a", "b", "c"], ["c", "d", "e"]), ("append", 1))
+        self.assertEqual(runner.board_change(["a", "b"], ["a", "b", "c"]), ("append", 2))
+
+    def test_nothing_new_and_real_changes(self):
+        self.assertEqual(runner.board_change(["a", "b"], ["a", "b"]), (None, 0))
+        self.assertEqual(runner.board_change(["a", "b", "c"], ["b", "c"]), (None, 0))
+        self.assertEqual(runner.board_change(["a", "b", "c"], ["b", "x", "d"]), ("reset", 0))
+        self.assertEqual(runner.board_change(["a", "b"], ["x", "y"]), ("reset", 0))
+        self.assertEqual(runner.board_change(["a"], []), (None, 0))
 
 if __name__ == "__main__":
     unittest.main()
@@ -1506,21 +2068,75 @@ class CoordinatorPromptTest(unittest.TestCase):
 
 class AppPrefsTest(unittest.TestCase):
     def test_prefs_round_trip_and_ignore_unknown_keys(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(runner, "APP_PREFS_FILE", os.path.join(d, "p.json")), \
-                mock.patch.object(runner, "APP_PREFS", ("alpha", "beta")):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(runner, "APP_PREFS_FILE", os.path.join(d, "p.json")):
             self.assertEqual(runner.app_prefs(), {})
-            self.assertEqual(runner.write_app_prefs({"alpha": 1, "bogus": True}), {"alpha": True})
-            runner.write_app_prefs({"beta": False})
-            self.assertEqual(runner.app_prefs(), {"alpha": True, "beta": False})
+            self.assertEqual(runner.write_app_prefs({"hideThinking": 0, "bogus": True}), {"hideThinking": False})
+            runner.write_app_prefs({"showEvents": True})
+            self.assertEqual(runner.app_prefs(), {"hideThinking": False, "showEvents": True})
+
+
+class ControlTest(_SwarmdHTTPTestBase):
+    """GET/POST /v1/control: every setting the app offers, for the board's settings tool."""
+
+    def test_list_and_change_each_kind(self):
+        runner.STORE.models = [{"id": "m1", "name": "Model One"}, {"id": "m2", "name": "Model Two"}]
+        prefs = os.path.join(self.state_dir, "app-prefs.json")
+        with mock.patch.object(runner, "APP_PREFS_FILE", prefs), \
+                mock.patch.object(runner, "plugins", lambda: [{"name": "example-tasks", "enabled": True}]), \
+                mock.patch.object(runner, "agy_version", lambda: ""), \
+                mock.patch.object(runner, "set_plugin") as set_plugin:
+            status, _, raw = self.request("GET", "/v1/control")
+            self.assertEqual(status, 200)
+            body = json.loads(raw)
+            rows = {r["key"]: r for r in body["settings"]}
+            self.assertEqual(rows["defaultModel"]["options"], ["m1", "m2"])
+            self.assertEqual(rows["appearance"]["value"], "system")
+            self.assertIs(rows["hideThinking"]["value"], True)
+            self.assertEqual(rows["sections"]["value"], [])
+            self.assertIs(rows["plugin:example-tasks"]["value"], True)
+
+            def change(key, value):
+                status, _, raw = self.request("POST", "/v1/control", body={"key": key, "value": value})
+                return status, json.loads(raw)
+
+            self.assertEqual(change("defaultModel", "m2")[1]["value"], "m2")
+            self.assertEqual(runner.STORE.default_model, "m2")
+            self.assertEqual(change("defaultModel", "nope")[0], 400)
+            self.assertEqual(change("agentMode", "plan")[1]["value"], "plan")
+            seq = runner.EVENTS.seq
+            self.assertEqual(change("appearance", "dark")[1]["value"], "dark")
+            self.assertIn("list", [e["type"] for e in runner.EVENTS.since(seq, 0.05)])
+            self.assertEqual(change("textScale", 1.16)[1]["value"], 1.16)
+            self.assertEqual(change("textScale", 3)[0], 400)
+            self.assertIs(change("hideThinking", False)[1]["value"], False)
+            self.assertEqual(runner.app_prefs(), {"appearance": "dark", "textScale": 1.16, "hideThinking": False})
+            # Apps before build 316 decode `prefs` as [String: Bool]: only switches go there, everything in appPrefs.
+            listed = json.loads(self.request("GET", "/v1/sessions")[2])
+            self.assertEqual(listed["prefs"], {"hideThinking": False})
+            self.assertEqual(listed["appPrefs"], {"appearance": "dark", "textScale": 1.16, "hideThinking": False})
+            self.assertEqual(change("sections", ["Work", "Life"])[1]["value"], ["Work", "Life"])
+            self.assertEqual(change("plugin:example-tasks", False)[0], 200)
+            set_plugin.assert_called_once_with("example-tasks", False)
+            self.assertEqual(change("instructions", "Be brief.")[1]["value"], "Be brief.")
+            self.assertEqual(change("rule:style", "No semicolons.")[1], {"key": "rule:style.md", "group": "Instructions",
+                                                                       "label": "Antigravity rule (always_on)", "value": "No semicolons."})
+            self.assertEqual(change("rule:style", "")[1]["value"], None)
+            self.assertEqual(change("bogus", 1)[0], 404)
 
 
 class VoiceRecordingBlockTest(unittest.TestCase):
     def test_transcript_hides_the_audio_note(self):
-        sent = "fix the parser\n\n<voice-recording>\nRecording:\n/x/voice/a.wav\n</voice-recording>"
-        self.assertEqual(runner.strip_voice_recording(sent), "fix the parser")
+        sent = "修一下 parser\n\n<voice-recording>\n原始录音：\n/x/voice/a.wav\n</voice-recording>"
+        self.assertEqual(runner.strip_hidden_blocks(sent), "修一下 parser")
         items = runner.step_items(0, 14, 3, _make_user_step(sent), sid="abc-123")
-        self.assertEqual(items[0]["text"], "fix the parser")
-        self.assertEqual(runner.strip_voice_recording("plain text"), "plain text")
+        self.assertEqual(items[0]["text"], "修一下 parser")
+        self.assertEqual(runner.strip_hidden_blocks("plain text"), "plain text")
+
+    def test_sent_at_line(self):
+        # 2026-12-01 12:14 UTC is 20:14 in Shanghai
+        self.assertEqual(runner.sent_at_block(1796127240), "<sent-at>2026-12-01 20:14 (Asia/Shanghai)</sent-at>")
+        both = "hi\n\n<voice-recording>\n/x.wav\n</voice-recording>\n\n" + runner.sent_at_block(0)
+        self.assertEqual(runner.strip_hidden_blocks(both), "hi")
 
 
 class SessionInfoPartsTest(unittest.TestCase):
@@ -1567,6 +2183,37 @@ class SessionInfoPartsTest(unittest.TestCase):
         got = {g["key"]: g["seconds"] for g in t["groups"]}
         self.assertEqual(got, {"first_token": 5.0, "thinking": 7.0, "output": 8.0, "tools": 12.0, "other": 3.0})
         self.assertEqual((t["total"], t["runs"]), (35.0, 1))
+
+    def test_time_leaves_out_idle_waits_and_runless_notices(self):
+        def at(sec):
+            return "2026-11-22T%02d:%02d:%06.3fZ" % (sec // 3600, sec % 3600 // 60, sec % 60)
+
+        def step(kind, start, end, run="a", tool=None, **md):
+            meta = {"createdAt": at(start), "completedAt": at(end), "executionId": run, **md}
+            if tool:
+                meta.update(source="CORTEX_STEP_SOURCE_MODEL", startedAt=at(start), toolCall={"name": tool})
+            return {"type": "CORTEX_STEP_TYPE_" + kind, "metadata": meta, "plannerResponse": {}}
+
+        def model(start, end, run="a"):
+            return step("PLANNER_RESPONSE", start, end, run, viewableAt=at(start + 2), finishedGeneratingAt=at(end))
+
+        steps = [
+            model(0, 10),                                       # 2 s first token, 8 s writing
+            step("RUN_COMMAND", 10, 20, tool="run_command"),     # 10 s tool
+            model(22, 30),                                      # 2 s pause, then 2 + 6
+            step("GENERIC", 30, 30 + 5 * 3600, tool="swarm_wait"),  # five hours on the board: no work
+            model(5 * 3600 + 1, 5 * 3600 + 11),                 # 2 + 8
+            step("ERROR_MESSAGE", 5 * 3600 + 71, 5 * 3600 + 71),  # a failed call and its backoff: 60 s retry
+            model(5 * 3600 + 72, 5 * 3600 + 82),                # 1 s pause, 2 + 8
+            model(9 * 3600, 9 * 3600 + 10),                     # four idle hours inside the run, then 2 + 8
+            step("ERROR_MESSAGE", 1000, 1000, run=""),          # agy notices with no run span days
+            step("ERROR_MESSAGE", 3 * 86400, 3 * 86400, run=""),
+            model(20 * 3600, 20 * 3600 + 10, run="b"),          # a second run: 2 + 8
+        ]
+        t = runner.time_parts(steps)
+        got = {g["key"]: g["seconds"] for g in t["groups"]}
+        self.assertEqual(got, {"first_token": 12.0, "output": 46.0, "tools": 10.0, "retries": 60.0, "other": 3.0})
+        self.assertEqual((t["total"], t["runs"]), (131.0, 2))
 
 
 class TelemetryTest(unittest.TestCase):
@@ -1673,6 +2320,37 @@ class StreamTailTest(unittest.TestCase):
             tmp.cleanup()
 
 
+class LoadOutsideLockTest(unittest.TestCase):
+    def test_a_plan_read_before_another_read_is_dropped(self):
+        # The pump parses a file without the store lock (load_db) and takes it under the lock (apply_db).
+        # A request that read the file in between already holds that state: the older plan must not win.
+        tmp = tempfile.TemporaryDirectory()
+        saved = runner.DIRS
+        runner.DIRS = {"cli": tmp.name, "app": tmp.name}
+        try:
+            path = os.path.join(tmp.name, "conversations", "abc.db")
+            _write_db(path, [(0, 14, 3, _make_user_step("hi"))])
+            s = runner.Session("abc", "cli")
+            plan = s.load_db()
+            self.assertEqual(s.db_items, [])  # loading changes nothing yet
+            stale = s.load_db()
+            self.assertTrue(s.apply_db(plan))
+            self.assertTrue(s.dirty)
+            self.assertEqual([i["text"] for i in s.db_items], ["hi"])
+            self.assertFalse(s.apply_db(stale))
+            self.assertIsNone(s.load_db())  # nothing new on disk
+            _write_db(path, [(1, 15, 3, _make_planner_step(answer="hello"))])
+            st = os.stat(path)
+            os.utime(path, (st.st_atime, st.st_mtime + 5))
+            plan = s.load_db()
+            self.assertTrue(s.read_db())  # a request read it first
+            self.assertFalse(s.apply_db(plan))
+            self.assertEqual([i["text"] for i in s.db_items], ["hi", "hello"])
+        finally:
+            runner.DIRS = saved
+            tmp.cleanup()
+
+
 class RunErrorTest(unittest.TestCase):
     def test_new_error_step_is_recorded_and_read(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1731,7 +2409,7 @@ class RunErrorTest(unittest.TestCase):
 
     def test_armed_schedule_parks_the_avatar(self):
         t = runner.now()
-        once = lambda ts, secs: {"ts": ts, "tool": {"name": "schedule", "args": '{\n "DurationSeconds": %d,\n "Prompt": "22:15 check' % secs}}
+        once = lambda ts, secs: {"ts": ts, "tool": {"name": "schedule", "args": '{\n "DurationSeconds": %d,\n "Prompt": "22:15 巡检' % secs}}
         self.assertAlmostEqual(runner.alarm_due(once(t - 60, 1200)), t + 1140)
         self.assertEqual(runner.alarm_due(once(t - 3600, 60)), 0)  # long overdue: will not fire
         self.assertEqual(runner.alarm_due({"ts": t, "tool": {"args": '{\n "CronExpression": "0 * * * *"'}}), float("inf"))
@@ -1743,6 +2421,29 @@ class RunErrorTest(unittest.TestCase):
         s.alarm_due = t + 600
         self.assertEqual(s.pose, "parked")
         self.assertFalse(s.busy)
+
+    def test_armed_schedules_since_agy_started(self):
+        t = runner.now()
+        sched = lambda ts, args, status="running": {"kind": "tool", "ts": ts, "tool": {"name": "schedule", "status": status, "args": args}}
+        cron = '{\n "CronExpression": "*/15 * * * *",\n "IsDaemon": true,\n "Prompt": "巡检"'
+        items = [
+            sched(t - 7200, '{\n "CronExpression": "0 * * * *"'),  # before this agy started: already gone
+            sched(t - 1800, cron),
+            {"kind": "agent", "ts": t - 1700, "text": "ok"},
+            sched(t - 1200, '{\n "DurationSeconds": "3600",\n "Prompt": "check"'),  # 40 minutes left
+            sched(t - 1200, '{\n "DurationSeconds": 600,\n "Prompt": "fired"'),  # fired already
+            sched(t - 600, '{\n "CronExpression": "0 9 * * *"', status="done"),  # ended
+            sched(t - 60, cron),  # the same cron again
+        ]
+        armed = runner.armed_schedules(items, t - 3600, t)
+        self.assertEqual([a for a, _ in armed], ['{\n "DurationSeconds": "3600",\n "Prompt": "check"', cron])
+        self.assertAlmostEqual(armed[0][1], 2400, delta=1)
+        self.assertIsNone(armed[1][1])
+        self.assertEqual(runner.armed_schedules(items, t, t), [])
+        # agy marks them done as it shuts down
+        gone = [dict(it, tool=dict(it["tool"], status="done")) if it.get("tool") else it for it in items]
+        self.assertEqual(runner.armed_schedules(gone, t - 3600, t), [])
+        self.assertEqual(len(runner.armed_schedules(gone, t - 3600, t, ended=True)), 3)  # with the ended cron
 
     def test_error_the_model_retried_past_is_hidden(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1776,7 +2477,7 @@ ASK_SCHEMA = {"type": "object", "properties": {
 }}
 
 
-class AskQuestionTest(_RunnerHTTPTestBase):
+class AskQuestionTest(_SwarmdHTTPTestBase):
     def _ask(self, sid):
         out = {}
         t = threading.Thread(target=lambda: out.update(r=runner.STORE.on_request("elicitation/create", {
@@ -1859,7 +2560,7 @@ class AskQuestionTest(_RunnerHTTPTestBase):
         self.assertEqual(out["r"], {"action": "decline"})
 
 
-class BackendStabilityAndPerfTest(_RunnerHTTPTestBase):
+class BackendStabilityAndPerfTest(_SwarmdHTTPTestBase):
     def test_get_session_does_not_load_the_conversation(self):
         import time
 
@@ -2250,7 +2951,7 @@ class BackendStabilityAndPerfTest(_RunnerHTTPTestBase):
         # 7) AgyLog skips Stream goroutine exited & .worktrees/ noise
         follower = runner.AgyLog()
         follower._line("I1121 13:47:22.1 1 stream.go:10] Stream goroutine exited normally")
-        follower._line("W1121 13:47:22.2 1 repo.go:426] failed to scan /Users/x/work/.worktrees/wt1")
+        follower._line("W1121 13:47:22.2 1 repo.go:426] failed to scan /Users/developer/work/.worktrees/wt1")
         follower._line("E1121 13:47:22.3 1 real.go:99] real failure")
         logged = runner.TELEMETRY.query({"kind": ["agy_log"]})
         self.assertEqual(len(logged), 1)
@@ -2288,7 +2989,7 @@ class BackendStabilityAndPerfTest(_RunnerHTTPTestBase):
         w_own = "worker-wm-own"
 
         s_coord = self._create_cli_session(coord, [(0, 14, 3, _make_user_step(text="Start"))])
-        s_coord.cwd = "/Users/me/Projects/app"
+        s_coord.cwd = "/tmp/work/demo"
         self._create_cli_session(w_run, [(0, 14, 3, _make_user_step(text="Run"))])
         self._create_cli_session(w_wait, [(0, 14, 3, _make_user_step(text="Wait"))])
         self._create_cli_session(w_stop, [(0, 14, 3, _make_user_step(text="Stop"))])
@@ -2347,7 +3048,7 @@ class BackendStabilityAndPerfTest(_RunnerHTTPTestBase):
         self.assertEqual(code, 200)
         sess_wait = json.loads(raw)["session"]
         self.assertEqual(sess_wait["model"], "gemini-4-neon-high")
-        self.assertEqual(sess_wait["cwd"], "/Users/me/Projects/app")
+        self.assertEqual(sess_wait["cwd"], "/tmp/work/demo")
 
         code, _, raw = self.request("GET", f"/v1/sessions/{w_run}?slim=1&limit=80&include_swarm=0")
         self.assertEqual(code, 200)
@@ -2357,7 +3058,7 @@ class BackendStabilityAndPerfTest(_RunnerHTTPTestBase):
         self.assertEqual(code, 200)
         sess_stop = json.loads(raw)["session"]
         self.assertEqual(sess_stop["model"], "gemini-3.8-flash-low")
-        self.assertEqual(sess_stop["cwd"], "/Users/me/Projects/app")
+        self.assertEqual(sess_stop["cwd"], "/tmp/work/demo")
 
         # Worker with its own workspace keeps its own cwd
         code, _, raw = self.request("GET", f"/v1/sessions/{w_own}?slim=1&limit=80&include_swarm=0")
@@ -2374,7 +3075,7 @@ class BackendStabilityAndPerfTest(_RunnerHTTPTestBase):
         self.assertEqual(code, 200)
         info_doc = json.loads(raw)
         self.assertEqual(info_doc["model"], "gemini-4-neon-high")
-        self.assertEqual(info_doc["cwd"], "/Users/me/Projects/app")
+        self.assertEqual(info_doc["cwd"], "/tmp/work/demo")
 
         # 3) Switching worker model via POST /v1/sessions/<id>/model updates both session and swarm_detail
         code, _, _ = self.request("POST", f"/v1/sessions/{w_wait}/model", body={"model": "gemini-3.8-flash-low"})
@@ -2439,154 +3140,7 @@ def _make_error_step(message="API request failed: 500", ts=1795220145):
     return _pb_varint(1, 17) + _pb_varint(4, 3) + _pb_bytes(5, meta) + _pb_bytes(24, err)
 
 
-class NotificationAndSortStateMachineTest(_RunnerHTTPTestBase):
-    def setUp(self):
-        super().setUp()
-        self.clock = [1795600000.0]
-        runner.now = lambda: self.clock[0]
-
-    def _rewrite_steps(self, sid, steps, mtime=None):
-        db_path = os.path.join(self.cli_dir, "conversations", sid + ".db")
-        _write_db(db_path, steps)
-        t = mtime if mtime is not None else self.clock[0]
-        os.utime(db_path, (t, t))
-        s = runner.STORE.get(sid, "cli")
-        s.db_stamp = None
-        s.read_db()
-        return s
-
-    def test_concurrent_tools_and_workers_never_reorder_sidebar_sort_at(self):
-        t0 = int(self.clock[0])
-        s_old = self._create_cli_session("sess-old", [(0, 14, 3, _make_user_step("old", ts=t0 - 200))])
-        s_new = self._create_cli_session("sess-new", [(0, 14, 3, _make_user_step("new", ts=t0 - 50))])
-        s_worker = self._create_cli_session("sess-w", [(0, 14, 3, _make_user_step("w", ts=t0 - 40))])
-        for sid, ts in (("sess-old", t0 - 200), ("sess-new", t0 - 50), ("sess-w", t0 - 40)):
-            # On the test clock, not the wall clock (the files would otherwise be newer than t1).
-            os.utime(os.path.join(self.cli_dir, "conversations", sid + ".db"), (ts, ts))
-        s_old.read_db()
-        s_new.read_db()
-        s_worker.read_db()
-
-        swarm_dir = os.path.join(self.cli_dir, "brain", "sess-old", ".system_generated", "swarm")
-        os.makedirs(swarm_dir, exist_ok=True)
-        with open(os.path.join(swarm_dir, "members.json"), "w") as f:
-            json.dump({"title": "Old Swarm", "members": {"w1": {"conversation_id": "sess-w", "phase": "RUNNING"}}}, f)
-        runner.STORE.scan()
-        runner.STORE.process_notifications(boot=True, now_mono=10.0)
-
-        self.assertEqual([x["id"] for x in runner.STORE.list()], ["sess-new", "sess-old"])
-        old_sort_at = s_old.summary()["sort_at"]
-
-        # Tool calls, thought, board wakeup on sess-old and replies on worker update db mtime,
-        # but must NEVER change sess-old's sort_at or sidebar position!
-        self.clock[0] += 100
-        t1 = int(self.clock[0])
-        self._rewrite_steps(
-            "sess-old",
-            [
-                (1, 101, 3, _make_board_wakeup_step(ts=t1)),
-                (2, 132, 3, _make_tool_step(name="run_command", ts=t1)),
-                (3, 15, 3, _make_planner_step(thought="Thinking hard", answer="", ts=t1)),
-            ],
-            mtime=float(t1),
-        )
-        self._rewrite_steps(
-            "sess-w",
-            [(1, 15, 3, _make_planner_step(answer="Worker finished sub-task", ts=t1))],
-            mtime=float(t1),
-        )
-        # Organize (rename/avatar) must also NOT change sort_at
-        code, _, _ = self.request("POST", "/v1/sessions/sess-old/organize", body={"title": "Renamed", "shape": "nuage"})
-        self.assertEqual(code, 200)
-
-        runner.STORE.process_notifications(boot=False, now_mono=20.0)
-        runner.STORE.process_notifications(boot=False, now_mono=25.0)
-        self.assertEqual(s_old.summary()["sort_at"], old_sort_at)
-        self.assertGreater(s_old.summary()["updated"], s_new.summary()["updated"])
-        # Order stays stable: sess-new still first!
-        self.assertEqual([x["id"] for x in runner.STORE.list()], ["sess-new", "sess-old"])
-
-        # User sending a message to sess-old bumps sort_at WITHOUT unread blue dot or alert push
-        self.clock[0] += 10
-        code, _, _ = self.request("POST", "/v1/sessions/sess-old/messages", body={"text": "ping"})
-        self.assertEqual(code, 202)
-        self.assertEqual([x["id"] for x in runner.STORE.list()], ["sess-old", "sess-new"])
-        self.assertLessEqual(s_old.summary()["unread_at"], s_old.summary()["read_at"])
-
-    def test_answer_in_a_turn_agy_keeps_open_marks_unread(self):
-        t0 = int(self.clock[0])
-        sid = "open-turn-1"
-        s = self._create_cli_session(sid, [(0, 14, 3, _make_user_step("start", ts=t0 - 100))])
-        s.read_db()
-        runner.STORE.process_notifications(boot=True, now_mono=100.0)
-        self.clock[0] += 5
-        s = self._rewrite_steps(sid, [
-            (0, 14, 3, _make_user_step("start", ts=t0 - 100)),
-            (1, 15, 3, _make_planner_step(answer="Done.", ts=int(self.clock[0]))),
-        ])
-        s.turn = True  # agy holds the prompt open after the final answer
-        self.clock[0] += runner.ANSWERED_AFTER + 1
-        self.assertTrue(s.working)
-        self.assertFalse(s.busy)
-        for mono in (200.0, 205.0, 210.0):
-            runner.STORE.process_notifications(boot=False, now_mono=mono)
-        self.assertGreater(s.summary()["unread_at"], s.summary()["read_at"])
-
-
-    def test_worker_dot_after_a_post_not_after_checks_and_reading_it_keeps_coordinator(self):
-        t0 = int(self.clock[0])
-        coord, worker = "wdot-coord", "wdot-worker"
-        s_coord = self._create_cli_session(coord, [(0, 14, 3, _make_user_step("go", ts=t0 - 50))])
-        s_worker = self._create_cli_session(worker, [(0, 14, 3, _make_user_step("brief", ts=t0 - 40))])
-        for sess in (s_coord, s_worker):
-            sess.read_db()
-        swarm_dir = os.path.join(self.cli_dir, "brain", coord, ".system_generated", "swarm")
-        os.makedirs(swarm_dir, exist_ok=True)
-        with open(os.path.join(swarm_dir, "members.json"), "w") as f:
-            json.dump({"members": {"w": {"conversation_id": worker, "phase": "RUNNING"}}}, f)
-        runner.STORE.scan()
-        runner.STORE.process_notifications(boot=True, now_mono=10.0)
-
-        def unread(sid):
-            x = runner.STORE.sessions[sid].summary()
-            return x["unread_at"] > x["read_at"]
-
-        # A round of checks that ends back in a wait: nothing to read, no dot.
-        self.clock[0] += 5
-        ts = int(self.clock[0])
-        steps = [(0, 14, 3, _make_user_step("brief", ts=t0 - 40)),
-                 (1, 132, 3, _make_tool_step("run_command", ts=ts)),
-                 (2, 132, 3, _make_tool_step("swarm_wait", ts=ts))]
-        self._rewrite_steps(worker, steps)
-        runner.STORE.process_notifications(boot=False, now_mono=20.0)
-        self.assertFalse(unread(worker))
-
-        # A board post, then back to waiting: the worker's row is unread, with no push or badge.
-        self.clock[0] += 5
-        ts = int(self.clock[0])
-        steps += [(3, 132, 3, _make_tool_step("post_message", args={"content": "@coordinator [done] ok"}, ts=ts)),
-                  (4, 132, 3, _make_tool_step("swarm_wait", ts=ts))]
-        self._rewrite_steps(worker, steps)
-        runner.STORE.process_notifications(boot=False, now_mono=30.0)
-        self.assertTrue(unread(worker))
-        self.assertEqual(runner.STORE._unread_count_locked(), 0)
-        runner.STORE.org["sessions"].setdefault(worker, {})["pinned"] = 1.0
-        pins = runner.STORE.sessions[coord].summary()["pinned_workers"]
-        self.assertEqual([(p["id"], p["unread_at"] > p["read_at"], p["asking"]) for p in pins], [(worker, True, False)])
-
-        # The coordinator answers too; reading the worker leaves the coordinator's dot alone.
-        self.clock[0] += 5
-        self._rewrite_steps(coord, [(0, 14, 3, _make_user_step("go", ts=t0 - 50)),
-                                    (1, 15, 3, _make_planner_step(answer="Done.", ts=int(self.clock[0])))])
-        runner.STORE.process_notifications(boot=False, now_mono=40.0)
-        runner.STORE.process_notifications(boot=False, now_mono=43.0)
-        self.assertTrue(unread(coord))
-        code, _, _ = self.request("POST", f"/v1/sessions/{worker}/read", body={"device_id": "mac-1"})
-        self.assertEqual(code, 200)
-        self.assertFalse(unread(worker))
-        self.assertTrue(unread(coord))
-
-class RunnerReplaySuppressionTest(_RunnerHTTPTestBase):
+class SwarmdReplaySuppressionTest(_SwarmdHTTPTestBase):
     def test_async_session_load_history_replay_is_suppressed_and_tail_capped(self):
         sid = "replay-storm-session"
         steps = [
@@ -2726,9 +3280,8 @@ class AskedQuestionSlimTest(unittest.TestCase):
         self.assertEqual(len(runner.slim_item(plain)["text"].split("\n\n")[2]), runner.SLIM_THOUGHT_MAX + 1)
 
     def test_answered_question_keeps_questions_and_answers_in_slim_items(self):
-        opts = ["(Recommended) " + "a practical long-horizon option " * 30, "an ambitious multi-stage option " * 30,
-                "a layered two-track option " * 30]
-        args = {"questions": [{"is_multi_select": False, "options": opts, "question": "Which bar should we set?"}]}
+        opts = ["(Recommended) " + "务实长程训练环境" * 30, "标杆级多阶段" * 30, "分层双轨" * 30]
+        args = {"questions": [{"is_multi_select": False, "options": opts, "question": "合格标准定在哪一档？"}]}
         output = "A1: " + opts[0]
         items = runner.step_items(0, 132, 3, _make_tool_step(
             name="ask_question", args=args, verb="", icon="", summary="", command=None, output=output))
@@ -2752,7 +3305,7 @@ class ChecklistTest(unittest.TestCase):
         self.assertEqual(tool["steps"][:3], [{"title": "Build kit", "status": "done"},
                                              {"title": "Smoke test", "status": "in_progress"},
                                              {"title": "Launch", "status": "pending"}])
-        self.assertEqual(tool["act"], ["Updating steps", "Updated steps"])
+        self.assertEqual(tool["act"], ["Update steps", "Update steps"])
         self.assertTrue(tool["detail"].startswith("1 of 14 done"))
 
 
@@ -2775,19 +3328,6 @@ class AgyOfflineStartTest(unittest.TestCase):
 
 
 class ComposerMenusTest(unittest.TestCase):
-    def test_prompt_blocks_turn_existing_mentions_into_links_in_place(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "my notes.txt")
-            open(path, "w").close()
-            blocks = runner.prompt_blocks("look at @[%s] and @[/nope/missing] please" % path)
-            self.assertEqual(blocks[0], {"type": "text", "text": "look at "})
-            self.assertEqual(blocks[1]["type"], "resource_link")
-            self.assertEqual(blocks[1]["uri"], "file://" + quote(path))
-            self.assertEqual(blocks[1]["name"], "my notes.txt")
-            self.assertEqual(blocks[2], {"type": "text", "text": " and @[/nope/missing] please"})
-        self.assertEqual(runner.prompt_blocks("plain"), [{"type": "text", "text": "plain"}])
-        self.assertEqual(runner.prompt_blocks(""), [])
-
     def test_remember_commands_dedupes_and_keeps_order(self):
         old = runner.COMMANDS_CACHE
         with tempfile.TemporaryDirectory() as d:
@@ -2805,25 +3345,6 @@ class ComposerMenusTest(unittest.TestCase):
                     self.assertEqual(json.load(f), out)
             finally:
                 runner.COMMANDS_CACHE = old
-
-    def test_mention_index_and_ranking(self):
-        with tempfile.TemporaryDirectory() as d:
-            os.makedirs(os.path.join(d, "src", "app"))
-            os.makedirs(os.path.join(d, "node_modules", "x"))
-            for f in ("README.md", "src/app/main.py", "src/app/readme_extra.txt", "node_modules/x/readme.md"):
-                open(os.path.join(d, f), "w").close()
-            root = os.path.realpath(d)
-            entries = runner.mention_index(root)
-            rels = [r for r, _ in entries]
-            self.assertIn(("src", True), entries)
-            self.assertIn("src/app/main.py", rels)
-            self.assertNotIn("node_modules/x/readme.md", rels)
-            res = runner.mention_candidates(folder=d, query="readme")
-            self.assertEqual(res["items"][0]["path"], "README.md")
-            self.assertEqual(res["items"][0]["abs"], os.path.join(root, "README.md"))
-            self.assertEqual(runner.mention_candidates(folder=d, query="mpy")["items"][0]["path"], "src/app/main.py")
-            self.assertEqual(runner.mention_candidates(folder=d, query="")["items"][0],
-                             {"kind": "folder", "path": "src", "abs": os.path.join(root, "src")})
 
     def test_agy_commands_prefers_the_conversations_own_list(self):
         class P:
@@ -2867,7 +3388,7 @@ class NativeWorkerMcpTest(unittest.TestCase):
             self.assertFalse(runner.native_worker(os.path.join(d, "missing.db")))
             self.assertFalse(runner.native_worker(None))
             plugins = os.path.join(d, "plugins")
-            for plugin, cfg in (("example", {"mcpServers": {"notes": {"url": "https://a/mcp/k"}}}),
+            for plugin, cfg in (("agentix", {"mcpServers": {"agentix": {"url": "https://a/mcp/k"}}}),
                                 ("local", {"mcpServers": {"x": {"command": "x"}}})):
                 os.makedirs(os.path.join(plugins, plugin))
                 with open(os.path.join(plugins, plugin, "mcp_config.json"), "w") as f:
@@ -2875,4 +3396,45 @@ class NativeWorkerMcpTest(unittest.TestCase):
             os.makedirs(os.path.join(plugins, "empty"))
             with mock.patch.object(runner, "PLUGINS_DIR", plugins):
                 self.assertEqual(runner.plugin_mcp_servers(),
-                                 [{"type": "http", "name": "notes", "url": "https://a/mcp/k", "headers": []}])
+                                 [{"type": "http", "name": "agentix", "url": "https://a/mcp/k", "headers": []}])
+
+
+class BugReportTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = (runner.TELEMETRY, runner.REPORTS)
+        runner.TELEMETRY = runner.Telemetry(os.path.join(self.tmp.name, "telemetry.db"))
+        runner.REPORTS = os.path.join(self.tmp.name, "reports")
+
+    def tearDown(self):
+        runner.TELEMETRY, runner.REPORTS = self.saved
+        self.tmp.cleanup()
+
+    def test_report_saves_files_and_one_timeline(self):
+        t = time.time()
+        runner.log("before the report")
+        runner.TELEMETRY.record("acp_slow", ms=3200.0, method="session/load")
+        body = {
+            "t": t, "device": "iphone", "build": 350, "note": "composer jumped", "id": "r1",
+            "screenshot": base64.b64encode(b"\xff\xd8jpeg").decode(),
+            "context": {"chat": "abc"},
+            "app": [{"t": t - 2, "kind": "keyboard", "phase": "will_show"}],
+            "web": [{"name": "chat", "trace": {"events": [{"t": t - 1, "kind": "dock", "rect": [0, 700, 390, 90]}]}}],
+            "hub": {"events": [{"t": t - 3, "kind": "v1", "path": "/v1/sessions"}]},
+        }
+        out = runner.save_report(body)
+        self.assertEqual(out["id"], "r1")
+        with open(os.path.join(out["path"], "screenshot.jpg"), "rb") as f:
+            self.assertEqual(f.read(), b"\xff\xd8jpeg")
+        with open(os.path.join(out["path"], "report.json")) as f:
+            saved = json.load(f)
+        self.assertNotIn("screenshot", saved)
+        self.assertTrue(any(e["kind"] == "log" and "before the report" in e["text"] for e in saved["runner"]["recent"]))
+        with open(os.path.join(out["path"], "timeline.txt")) as f:
+            timeline = f.read()
+        self.assertIn("composer jumped", timeline)
+        order = [k for k in ("v1", "keyboard", "dock", "REPORT") if k]
+        positions = [timeline.index(" %s " % k) for k in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("acp_slow", timeline)
+        self.assertIn("web:chat", timeline)

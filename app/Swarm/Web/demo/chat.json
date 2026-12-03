@@ -147,7 +147,7 @@
       "ord": 3,
       "kind": "thought",
       "ts": 1763700064,
-      "text": "Reviewing the old WebHost.swift and checking Liquid Glass CSS flags."
+      "text": "Reviewing WebHost.swift in the host app and checking Liquid Glass CSS flags."
     },
     {
       "id": "s4",
@@ -233,7 +233,7 @@
       "ord": 7,
       "kind": "agent",
       "ts": 1763700084,
-      "text": "## WebKit Main Content Architecture\n\nEverything inside the main column now scrolls on `WKWebView.scrollView`, allowing the native **Liquid Glass** header and floating composer to sample real content underneath.\n\n```swift\nprivate static func enableSystemAppearance(_ preferences: WKPreferences) {\n    let sel = NSSelectorFromString(\"_setUseSystemAppearance:\")\n    guard preferences.responds(to: sel) else { return }\n    typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void\n    unsafeBitCast(preferences.method(for: sel), to: Setter.self)(preferences, sel, true)\n}\n```\n\n| Surface | Owner | Notes |\n| --- | --- | --- |\n| Sidebar & Header | SwiftUI | Native `NavigationSplitView` and toolbar |\n| Transcript & Composer | WKWebView | Keyed DOM diffing and `plaintext-only` paste |\n| Image Lightbox | SwiftUI | Native pinch zoom and share sheet |\n\n- [x] Private Liquid Glass switch with `@supports` fallback\n- [x] Incremental `patch` updates that keep open folds intact\n- [ ] Archive builds for iOS and Mac Catalyst\n\n```bash\nxcodebuild -project Swarm.xcodeproj -scheme Swarm -destination 'platform=macOS,variant=Mac Catalyst' -derivedDataPath build-mac PRODUCT_BUNDLE_IDENTIFIER=com.example.agentix.dev CODE_SIGN_IDENTITY=- build | tail -5\n```"
+      "text": "## WebKit Main Content Architecture\n\nEverything inside the main column now scrolls on `WKWebView.scrollView`, allowing the native **Liquid Glass** header and floating composer to sample real content underneath.\n\n```swift\nprivate static func enableSystemAppearance(_ preferences: WKPreferences) {\n    let sel = NSSelectorFromString(\"_setUseSystemAppearance:\")\n    guard preferences.responds(to: sel) else { return }\n    typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void\n    unsafeBitCast(preferences.method(for: sel), to: Setter.self)(preferences, sel, true)\n}\n```\n\n| Surface | Owner | Notes |\n| --- | --- | --- |\n| Sidebar & Header | SwiftUI | Native `NavigationSplitView` and toolbar |\n| Transcript & Composer | WKWebView | Keyed DOM diffing and `plaintext-only` paste |\n| Image Lightbox | SwiftUI | Native pinch zoom and share sheet |\n\n- [x] Private Liquid Glass switch with `@supports` fallback\n- [x] Incremental `patch` updates that keep open folds intact\n- [ ] TestFlight upload for iOS and Mac Catalyst\n\n```bash\nxcodebuild -project Swarm.xcodeproj -scheme Swarm -destination 'platform=macOS,variant=Mac Catalyst' -derivedDataPath build-mac PRODUCT_BUNDLE_IDENTIFIER=com.example.agentix.dev CODE_SIGN_IDENTITY=- build | tail -5\n```"
     },
     {
       "id": "s7a",
@@ -313,7 +313,7 @@
   ],
   "question": {
     "id": "q-1",
-    "title": "Tag release 0.12 now?",
+    "title": "Ship build 12 to TestFlight now?",
     "options": [
       {
         "id": "yes",

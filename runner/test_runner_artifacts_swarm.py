@@ -11,7 +11,7 @@ import unittest
 
 import runner
 from test_runner import (
-    _RunnerHTTPTestBase,
+    _SwarmdHTTPTestBase,
     _make_jpeg_bytes,
     _make_planner_step,
     _make_png,
@@ -35,7 +35,7 @@ def _hdr(headers, name, default=None):
     return default
 
 
-class RunnerBrainAndArtifactsTest(_RunnerHTTPTestBase):
+class SwarmdBrainAndArtifactsTest(_SwarmdHTTPTestBase):
     def test_controlled_brain_static_security_etag_and_no_gzip(self):
         sid = "conv-brain-sec"
         self._create_cli_session(sid, [(0, 14, 3, _make_user_step(text="hello"))])
@@ -288,7 +288,7 @@ class RunnerBrainAndArtifactsTest(_RunnerHTTPTestBase):
             runner.STORE.send = orig_send
 
 
-class SwarmProtocolExtensionsTest(_RunnerHTTPTestBase):
+class SwarmProtocolExtensionsTest(_SwarmdHTTPTestBase):
     def test_plan_view_fallback_channels_frames_and_attention(self):
         coord = "coord-adv-1"
         worker_a = "worker-ui-1"
@@ -477,7 +477,7 @@ class SwarmProtocolExtensionsTest(_RunnerHTTPTestBase):
         self.assertFalse(any(a["kind"] == "stall" for a in sw_done["attention"]))
 
 
-class RunnerSubprocessE2ETest(unittest.TestCase):
+class SwarmdSubprocessE2ETest(unittest.TestCase):
     def test_isolated_runner_http_and_sse_v2_e2e(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

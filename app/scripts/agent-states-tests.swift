@@ -13,7 +13,7 @@ func summary(_ id: String, working: Bool, pose: String? = nil, waiting: Bool = f
 }
 
 // The agent's own report wins over its member row, which the coordinator's runner makes and which
-// lags (the list said working while the chat chip said idle).
+// lags (the 1129 case: the list said working, the chat chip said idle).
 var s = AgentStates()
 s.report(summary("w", working: true))
 check(s.state("w", member: ("waiting", nil)) == .working, "own report beats a stale member row")

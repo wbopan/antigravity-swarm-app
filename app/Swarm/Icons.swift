@@ -83,6 +83,8 @@ struct Look: Equatable {
     var shape: String = Bloub.round
     var face: String = Bloub.autoFaces[0]
     var hex: String
+    /// A subagent: its parent's mark hollowed out (a tint inside, the color as outline and eyes).
+    var hollow = false
     var color: Color { Color(hex: hex) }
 }
 
@@ -101,7 +103,10 @@ enum Looks {
     /// point. Colors come from the runner, which gives each member one when it first appears and keeps it,
     /// so they hold across launches and devices; only an older runner leaves the app to pick. The face
     /// follows the name. Stopped members are drawn gray, and take their first choice.
-    static func members(_ members: [Member]) -> [String: Look] {
+    /// A subagent takes its parent's look, hollow (`coordinator` is the lead's own, when known), and
+    /// never holds a shape or a color of the pool.
+    static func members(_ all: [Member], coordinator: Look? = nil) -> [String: Look] {
+        let members = all.filter { !$0.isSubagent }
         let isAlive = { (m: Member) in AgentState(member: m.state) != .stopped }
         let alive = members.filter(isAlive)
         var shapes = Set(alive.compactMap { Bloub.valid(shape: $0.shape) })
@@ -132,6 +137,13 @@ enum Looks {
             let face = Bloub.valid(face: m.face) ?? Bloub.autoFaces[IconPalette.hash(m.name + "/face") % Bloub.autoFaces.count]
             out[m.name] = Look(shape: shape!, face: face, hex: hex!)
         }
+        for m in all where m.isSubagent {
+            let lead = coordinator ?? m.parentConversation.flatMap { sessionLook($0) }
+            var look = (m.parent == "coordinator" ? lead : m.parent.flatMap { out[$0] })
+                ?? Look(hex: IconPalette.auto[IconPalette.start(m.parent ?? m.name)])
+            look.hollow = true
+            out[m.name] = look
+        }
         last.merge(out) { $1 }
         return out
     }
@@ -144,6 +156,9 @@ enum Looks {
     }
 
     private static var last: [String: Look] = [:]
+
+    /// A conversation's own look by id (the app model's summaries), for a lead's subagents.
+    static var sessionLook: (String) -> Look? = { _ in nil }
 }
 
 
@@ -210,9 +225,10 @@ struct NativeSpinner: UIViewRepresentable {
     }
 }
 
-/// Every agent's and conversation's mark: its bloub in its color (shape by role). Its eyes rest open, up and to the right; working, they look about; watching a
+/// Every agent's and conversation's mark: its bloub in its color (the user picked "shape by role",
+/// 2026-11-28). Its eyes rest open, up and to the right; working, they look about; watching a
 /// background task, they look down at it; speaking (reply text streaming in), the bloub turns into
-/// three hopping dots. Waiting on you it carries an orange dot; stopped, its own color fades toward gray and its eyes are two lines.
+/// three hopping dots. Waiting on the user it carries an orange dot; stopped, its own color fades toward gray and its eyes are two lines.
 struct AgentIcon: View {
     let look: Look
     var size: CGFloat = 24
@@ -220,14 +236,15 @@ struct AgentIcon: View {
     /// Unread: a blue dot at the same spot; a question waiting on you (orange) wins.
     var unread = false
     /// A small spinner at the same spot while it works or speaks (after both dots). The badge is part
-    /// of the mark everywhere it shows; the page draws the same (`Bloub.svg`).
+    /// of the mark everywhere it shows (the user, 2026-11-28); the page draws the same (`Bloub.svg`).
     var spinner = true
 
     var body: some View {
+        let _ = Perf.count("body.AgentIcon")
         BloubMark(shape: look.shape, face: look.face,
                   color: state == .stopped ? look.color.mix(with: Color(.systemGray3), by: 0.55) : look.color,
                   size: size, motion: motion,
-                  key: "\(look.shape)/\(look.face)/\(look.hex)")
+                  key: "\(look.shape)/\(look.face)/\(look.hex)", hollow: look.hollow)
             .overlay(alignment: .topTrailing) {
                 if state == .asking || unread {
                     Circle().fill(state == .asking ? Color.orange : Color.accentColor)

@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agentix",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  // To use your own domain instead of *.workers.dev, set workers_dev to false and uncomment:
+  // "routes": [{ "pattern": "agentix.example.com", "custom_domain": true }],
+  // One Hub object holds every agent, post and conversation step, and the runners' WebSockets.
+  "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  "observability": { "enabled": true }
+  // Secrets (wrangler secret put):
+  //   RUNNER_KEY  runners (/exec, /sync)
+  //   APP_KEY     the Agentix app (/api, /v1)
+  //   HUB_KEY     optional second admin key (/api, /v1)
+  //   PLUGIN_KEY  the Agentix MCP plugin URL (/mcp/<PLUGIN_KEY>)
+}

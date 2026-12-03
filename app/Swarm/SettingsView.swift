@@ -50,6 +50,19 @@ enum Prefs {
     static let showEvents = "showEvents"
     static let hideRevive = "hideRevive"
     static let showAgentMessages = "showAgentMessages"
+    /// Kept on the runner and shared by every device (AppModel.syncSharedPrefs), where agents can change them too
+    /// (the board's `settings` tool). The microphone stays on each device.
+    static let shared = [appearance, textScale, hideThinking, showEvents, hideRevive, showAgentMessages]
+
+    /// A shared setting as this device holds it; nil when it was never set here.
+    static func value(_ key: String, in defaults: UserDefaults = .standard) -> PrefValue? {
+        guard defaults.object(forKey: key) != nil else { return nil }
+        switch key {
+        case appearance: return defaults.string(forKey: key).map(PrefValue.string)
+        case textScale: return .number(defaults.double(forKey: key))
+        default: return .bool(defaults.bool(forKey: key))
+        }
+    }
 
     /// The text sizes the slider stops at, as a scale of the platform's own body size.
     static let textScales: [Double] = [0.85, 0.92, 1, 1.08, 1.16, 1.25, 1.35]
@@ -81,14 +94,22 @@ final class SettingsData {
         loading = true
         defer { loading = false }
         error = nil
-        async let u = try? model.api.usage()
+        async let u: Result<Usage, Error> = {
+            do { return .success(try await model.api.usage()) } catch { return .failure(error) }
+        }()
         do {
             config = try await model.api.config()
+            if let q = config?.settings.first(where: { $0.key == "queuedMessages" })?.choice {
+                model.meta?.steering = (q != "queue")
+            }
             loaded = true
         } catch {
             self.error = error.localizedDescription
         }
-        usage = await u
+        switch await u {
+        case .success(let value): usage = value
+        case .failure(let failure): if self.error == nil { self.error = failure.localizedDescription }
+        }
     }
 
     func save(_ model: AppModel, _ key: String, _ value: Any) {
@@ -101,6 +122,9 @@ final class SettingsData {
             model.meta?.model = s
             model.newModel = nil
         }
+        if key == "queuedMessages", let s = value as? String {
+            model.meta?.steering = (s != "queue")
+        }
         Task {
             do {
                 config = try await model.api.setConfig(key, value)
@@ -112,8 +136,8 @@ final class SettingsData {
         }
     }
 
-    /// The tightest quota window, for the Usage row's trailing value.
-    var lowest: UsageBucket? { usage?.groups.flatMap(\.buckets).min { $0.remaining < $1.remaining } }
+    /// The tightest of the limits that run out, for the Usage row's trailing value.
+    var lowest: UsageLimit? { usage?.accounts.flatMap(\.limits).filter(\.key).min { $0.remaining < $1.remaining } }
 }
 
 // MARK: iPhone and iPad
@@ -217,13 +241,18 @@ private struct GeneralPane: View {
     let data: SettingsData
     private var notifications: NotificationManager { NotificationManager.shared }
 
+
     var body: some View {
-        SettingsSection(footer: "Alerts while the app is open, and the unread count on its icon.") {
+        SettingsSection {
             notificationRow
         }
-        .onAppear { notifications.refreshAuthorizationStatus() }
+        .onAppear {
+            notifications.refreshAuthorizationStatus()
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { notifications.refreshAuthorizationStatus() }
+            if phase == .active {
+                notifications.refreshAuthorizationStatus()
+                }
         }
         if let config = data.config {
             let settings = config.settings
@@ -365,17 +394,107 @@ private struct UsagePane: View {
 
     var body: some View {
         if let usage = data.usage {
-            ForEach(usage.groups) { group in
-                SettingsSection(header: group.name, footer: group.models) {
-                    ForEach(group.buckets) { bucket in
-                        SettingsRow(bucket.title) { QuotaBar(bucket: bucket) }
-                    }
-                }
+            ForEach(usage.accounts) { account in
+                UsageAccountSection(account: account)
             }
         } else {
             SettingsLoading(data: data)
         }
     }
+}
+
+/// One account: the limits that run out as full rows, the rest folded under Other Limits.
+private struct UsageAccountSection: View {
+    let account: UsageAccount
+    /// Screenshots: `-usageOpen YES` opens every account's Other Limits at launch.
+    @State private var open = UserDefaults.standard.bool(forKey: "usageOpen")
+
+    private var key: [UsageLimit] { account.limits.filter(\.key) }
+    private var other: [UsageLimit] { account.limits.filter { !$0.key } }
+
+    var body: some View {
+        SettingsSection(header: account.name, headerTrailing: account.plan, footer: account.note.flatMap { $0.isEmpty ? nil : $0 }) {
+            if let error = account.error {
+                Text(error).font(.footnote).foregroundStyle(.red)
+            }
+            ForEach(key) { limit in
+                if isMac {
+                    SettingsRow(limit.title) { QuotaBar(limit: limit) }
+                } else {
+                    QuotaBar(limit: limit, title: limit.title)
+                }
+            }
+            if !other.isEmpty {
+                OtherLimits(limits: other, open: $open)
+            }
+        }
+    }
+}
+
+/// The folded limits: one row with the lowest of them; opened, a thin bar each.
+private struct OtherLimits: View {
+    let limits: [UsageLimit]
+    @Binding var open: Bool
+
+    private var summary: String {
+        let low = Int(((limits.map(\.remaining).min() ?? 1) * 100).rounded())
+        return low >= 100 ? "100% left" : "\(low)% left or more"
+    }
+
+    var body: some View {
+        if isMac {
+            SettingsRow("") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button { withAnimation(Motion.standard) { open.toggle() } } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                                .rotationEffect(.degrees(open ? 90 : 0))
+                            Text(open ? "Other limits" : "Other limits, \(summary)")
+                        }
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    if open {
+                        ForEach(limits) { MiniQuota(limit: $0) }
+                    }
+                }
+            }
+        } else {
+            DisclosureGroup(isExpanded: $open) {
+                ForEach(limits) { MiniQuota(limit: $0) }
+            } label: {
+                LabeledContent("Other Limits") {
+                    if !open { Text(summary) }
+                }
+            }
+        }
+    }
+}
+
+/// A folded limit: its name, a thin bar and the percentage left.
+private struct MiniQuota: View {
+    let limit: UsageLimit
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(limit.title).font(isMac ? .footnote : .subheadline).lineLimit(1)
+                .frame(width: isMac ? 150 : nil, alignment: .leading)
+            if !isMac { Spacer(minLength: 8) }
+            ProgressView(value: min(1, max(0, limit.remaining)))
+                .tint(quotaTint(limit.remaining))
+                .frame(width: isMac ? 110 : 56)
+            Text("\(Int((limit.remaining * 100).rounded()))%")
+                .font(isMac ? .footnote : .subheadline).monospacedDigit().foregroundStyle(.secondary)
+                .lineLimit(1).fixedSize()
+                .frame(minWidth: 40, alignment: .trailing)
+        }
+        .help(limit.reset.map { "Resets in \(until($0))" } ?? "")
+    }
+}
+
+private func quotaTint(_ remaining: Double) -> Color {
+    remaining < 0.15 ? .red : remaining < 0.4 ? .orange : .accentColor
 }
 
 private struct ConnectionPane: View {
@@ -384,9 +503,9 @@ private struct ConnectionPane: View {
     @State private var token = ""
 
     var body: some View {
-        SettingsSection(header: "Runner", footer: "The address of the Agentix runner on your Mac, and the RUNNER_TOKEN it was started with (empty when it has none).", macHeader: false) {
+        SettingsSection(header: "Server", macHeader: false) {
             SettingsRow("Address", stacked: true) {
-                TextField(API.defaultBase, text: $base, axis: .vertical)
+                TextField("Address", text: $base, axis: .vertical)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
@@ -455,6 +574,8 @@ private struct AboutPane: View {
                 }
             }
         }
+        SettingsSection {
+        }
     }
 }
 
@@ -475,25 +596,35 @@ private struct SettingsLoading: View {
     }
 }
 
-/// One quota window: how much is left and when it refills.
+/// A limit that runs out: how much is left, a bar, and when it refills.
 private struct QuotaBar: View {
-    let bucket: UsageBucket
+    let limit: UsageLimit
+    /// iPhone: the limit's name leads the first line (the Mac shows it in the label column).
+    var title: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("\(Int((bucket.remaining * 100).rounded()))% left").monospacedDigit()
-                    .contentTransition(.numericText(value: bucket.remaining))
-                    .animation(Motion.slow, value: bucket.remaining)
-                Spacer()
-                if let reset = bucket.reset {
+                if let title {
+                    Text(title)
+                    Spacer()
+                }
+                Text("\(Int((limit.remaining * 100).rounded()))% left").fontWeight(.semibold).monospacedDigit()
+                    .contentTransition(.numericText(value: limit.remaining))
+                    .animation(Motion.slow, value: limit.remaining)
+                if isMac, let reset = limit.reset {
+                    Spacer()
                     Text("Resets in \(until(reset))").font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            ProgressView(value: min(1, max(0, bucket.remaining)))
-                .tint(bucket.remaining < 0.15 ? .red : bucket.remaining < 0.4 ? .orange : .accentColor)
+            ProgressView(value: min(1, max(0, limit.remaining)))
+                .tint(quotaTint(limit.remaining))
+            if !isMac, let reset = limit.reset {
+                Text("Resets in \(until(reset))").font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
-        .frame(maxWidth: 300)
+        .frame(maxWidth: isMac ? 300 : .infinity)
         .padding(.vertical, 2)
     }
 }
@@ -519,13 +650,17 @@ private let macLabelWidth: CGFloat = 190
 /// A group of rows: a form section on iPhone, a block followed by a rule on the Mac.
 struct SettingsSection<Content: View>: View {
     var header: String?
+    /// A quiet value at the header's end (an account's plan).
+    var headerTrailing: String?
     var footer: String?
     /// The Mac shows the header as a bold line of its own; off where the rows carry their own labels.
     var macHeader = true
     @ViewBuilder var content: Content
 
-    init(header: String? = nil, footer: String? = nil, macHeader: Bool = true, @ViewBuilder content: () -> Content) {
+    init(header: String? = nil, headerTrailing: String? = nil, footer: String? = nil, macHeader: Bool = true,
+         @ViewBuilder content: () -> Content) {
         self.header = header
+        self.headerTrailing = headerTrailing
         self.footer = footer
         self.macHeader = macHeader
         self.content = content()
@@ -535,7 +670,10 @@ struct SettingsSection<Content: View>: View {
         if isMac {
             VStack(alignment: .leading, spacing: 8) {
                 if let header, macHeader {
-                    MacRow(header) { EmptyView() }.fontWeight(.semibold)
+                    MacRow(header) {
+                        if let headerTrailing { Text(headerTrailing).font(.footnote).foregroundStyle(.secondary).fontWeight(.regular) }
+                    }
+                    .fontWeight(.semibold)
                 }
                 content
                 if let footer {
@@ -551,7 +689,13 @@ struct SettingsSection<Content: View>: View {
             Section {
                 content
             } header: {
-                if let header { Text(header) }
+                if let header {
+                    HStack {
+                        Text(header)
+                        Spacer()
+                        if let headerTrailing { Text(headerTrailing).fontWeight(.regular) }
+                    }
+                }
             } footer: {
                 if let footer { Text(footer) }
             }

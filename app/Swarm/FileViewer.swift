@@ -1,9 +1,10 @@
 import SwiftUI
 import UIKit
 
-// A text file on the runner's Mac, opened from a `file:///…#L14-L18` link in an answer: the right
-// pane on iPad and Mac, a full-screen cover on iPhone. The text comes from the runner's `/v1/file`;
-// the linked lines are tinted and scrolled into view.
+// A file on the work Mac, opened from a `file:///…#L14-L18` link in an answer: the right pane on
+// iPad and Mac, a page in the drawer on iPhone. Text comes from the runner's `/v1/file` with the
+// linked lines tinted and scrolled into view; an image comes as is from `/v1/fs` and zooms; any
+// other binary file gets its name, size and a Share button.
 
 struct FileRef: Hashable, Codable {
     var path: String
@@ -12,9 +13,21 @@ struct FileRef: Hashable, Codable {
 
     var name: String { (path as NSString).lastPathComponent }
 
-    /// An HTML file opens as a web page (through the runner's `/v1/fs`), not as text.
+    private var ext: String { (path as NSString).pathExtension.lowercased() }
+
+    /// HTML, PDF and SVG open as a web page (through the runner's `/v1/fs`), not as text.
     var isPage: Bool {
-        lines == nil && path.hasPrefix("/") && ["html", "htm"].contains((path as NSString).pathExtension.lowercased())
+        lines == nil && path.hasPrefix("/") && ["html", "htm", "pdf", "svg"].contains(ext)
+    }
+
+    /// A picture UIImage decodes, shown fitted to the pane.
+    var isImage: Bool {
+        ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff"].contains(ext)
+    }
+
+    /// The runner path serving the file's bytes as they are.
+    var rawPath: String {
+        "/v1/fs" + (path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path)
     }
 
     /// The linked lines as a range, start and end in order; nil when the link names none.
@@ -42,6 +55,7 @@ struct LocalFile: Decodable, Sendable {
     let size: Int
     let truncated: Bool
     let text: String
+    var binary: Bool? = nil
 }
 
 struct FileViewerView: View {
@@ -59,6 +73,18 @@ struct FileViewerView: View {
     private static let font = Font.system(size: 12.5, design: .monospaced)
 
     var body: some View {
+        if ref.isImage {
+            FileImageView(ref: ref, topPadding: topPadding, reloadTrigger: reloadTrigger)
+        } else if let binarySize {
+            FileBinaryView(ref: ref, size: binarySize, topPadding: topPadding)
+        } else {
+            textBody
+        }
+    }
+
+    @State private var binarySize: Int?
+
+    private var textBody: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 if let error, lines.isEmpty {
@@ -76,7 +102,7 @@ struct FileViewerView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, topPadding + 60)
                 } else if lines.isEmpty {
-                    ProgressView()
+                    WaitSpinner()
                         .frame(maxWidth: .infinity)
                         .padding(.top, topPadding + 80)
                 } else {
@@ -99,8 +125,10 @@ struct FileViewerView: View {
                     }
                     .padding(.top, topPadding + 8)
                     .padding(.bottom, 40)
+                    .transition(.arrive)
                 }
             }
+            .animation(Motion.arrive, value: lines.isEmpty)
             .background(Color.paper)
             .onChange(of: lines.count) { _, count in
                 guard count > 0, let target = ref.lines?.lowerBound else { return }
@@ -146,13 +174,19 @@ struct FileViewerView: View {
     }
 
     private func load(force: Bool) async {
-        if !force, loadedPath == ref.path, !lines.isEmpty { return }
+        if !force, loadedPath == ref.path, !lines.isEmpty || binarySize != nil { return }
         if loading { return }
         loading = true
         defer { loading = false }
         error = nil
         do {
             let file = try await model.api.localFile(ref.path)
+            if file.binary == true {
+                binarySize = file.size
+                loadedPath = ref.path
+                return
+            }
+            binarySize = nil
             let lang = Self.language(for: file.name)
             var split = file.text.components(separatedBy: "\n")
             if split.count > 1, split.last == "" { split.removeLast() }
@@ -177,6 +211,123 @@ struct FileViewerView: View {
     }
 }
 
+/// An image file, fitted to the pane on the paper background; pinch, double-tap or trackpad to zoom.
+private struct FileImageView: View {
+    @Environment(AppModel.self) private var model
+    let ref: FileRef
+    var topPadding: CGFloat
+    var reloadTrigger: Int
+
+    @State private var image: UIImage?
+    @State private var error: String?
+
+    var body: some View {
+        ZStack {
+            Color.paper
+            if let image {
+                ZoomableImageView(image: image)
+                    .padding(.top, topPadding)
+                    .transition(.arrive)
+            } else if let error {
+                VStack(spacing: 10) {
+                    Text("Couldn't open image")
+                        .font(.headline)
+                    Text(error)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.ink2)
+                        .multilineTextAlignment(.center)
+                    Button("Retry") { Task { await load() } }
+                        .buttonStyle(.bordered)
+                }
+                .padding(32)
+            } else {
+                WaitSpinner()
+            }
+        }
+        .animation(Motion.arrive, value: image == nil)
+        .task(id: ref.path) { image = nil; await load() }
+        .onChange(of: reloadTrigger) { _, _ in Task { await load() } }
+    }
+
+    private func load() async {
+        error = nil
+        do {
+            let data = try await model.api.data(ref.rawPath, timeout: 120)
+            let decoded = await Task.detached(priority: .userInitiated) {
+                UIImage(data: data)?.preparingForDisplay()
+            }.value
+            guard let decoded else { throw CocoaError(.fileReadCorruptFile) }
+            image = decoded
+        } catch {
+            if image == nil { self.error = error.localizedDescription }
+        }
+    }
+}
+
+/// A binary file the app can't show: its name and size, and the file itself to share or open
+/// in another app once it has been fetched.
+private struct FileBinaryView: View {
+    @Environment(AppModel.self) private var model
+    let ref: FileRef
+    let size: Int
+    var topPadding: CGFloat
+
+    @State private var local: URL?
+    @State private var error: String?
+
+    private static let shareMax = 200 * 1024 * 1024
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "doc")
+                .font(.system(size: 34, weight: .light))
+                .foregroundStyle(Color.ink2)
+            Text(ref.name)
+                .font(.headline)
+                .multilineTextAlignment(.center)
+            Text("No preview")
+                .font(.subheadline)
+                .foregroundStyle(Color.ink2)
+            Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
+                .font(.subheadline)
+                .foregroundStyle(Color.ink2)
+                .multilineTextAlignment(.center)
+            if let local {
+                ShareLink(item: local) {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.bordered)
+            } else if let error {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(Color.ink2)
+            } else if size <= Self.shareMax {
+                WaitSpinner()
+            }
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.top, topPadding)
+        .background(Color.paper)
+        .task(id: ref.path) { await fetch() }
+    }
+
+    private func fetch() async {
+        guard size <= Self.shareMax else { return }
+        do {
+            let data = try await model.api.data(ref.rawPath, timeout: 300)
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("files", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(ref.name)
+            try data.write(to: url)
+            local = url
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
 /// The title capsule above a file: its name and the linked lines; the menu copies the path.
 struct FileCapsule: View {
     let ref: FileRef
@@ -196,7 +347,7 @@ struct FileCapsule: View {
             }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "doc.text")
+                Image(systemName: ref.isImage ? "photo" : "doc.text")
                     .font(.system(size: fontSize - 0.5, weight: .medium))
                     .foregroundStyle(Color.accentColor)
                 Text(ref.name)

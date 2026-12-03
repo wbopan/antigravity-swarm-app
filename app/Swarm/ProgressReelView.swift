@@ -21,15 +21,16 @@ struct SwarmAsyncImage: View {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
+                    .transition(.arrive)
             } else if failed {
                 Image(systemName: "photo")
                     .font(.system(size: 20, weight: .regular))
                     .foregroundStyle(Color.ink2)
             } else {
-                ProgressView()
-                    .controlSize(.small)
+                WaitSpinner(small: true)
             }
         }
+        .animation(Motion.arrive, value: image != nil)
         .task(id: path) {
             await load()
         }

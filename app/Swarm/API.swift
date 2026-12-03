@@ -12,14 +12,14 @@ enum APIError: LocalizedError {
     }
 }
 
-/// The runner on the user's Mac. Its address and token come from Settings, else from the build
-/// (SWARM_DEFAULT_BASE / SWARM_DEFAULT_TOKEN in Config/Local.xcconfig), else the runner's default port here.
+/// The Agentix hub, which carries the runner's API to the machine that runs it and answers from its own
+/// copy of the conversations while that machine is off.
 @MainActor
 struct API {
     nonisolated static var defaultBase: String {
-        let built = (Bundle.main.object(forInfoDictionaryKey: "SwarmDefaultBase") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return built.isEmpty ? "http://127.0.0.1:41120" : built
+        let configured = ((Bundle.main.object(forInfoDictionaryKey: "SwarmDefaultBase") as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return configured.isEmpty ? "http://127.0.0.1:41120" : configured
     }
     nonisolated static var defaultToken: String {
         (Bundle.main.object(forInfoDictionaryKey: "SwarmDefaultToken") as? String) ?? ""
@@ -85,7 +85,7 @@ struct API {
         return try makeDecoder().decode(type, from: data)
     }
 
-    /// Every request to the runner is built here: the app's own calls, and the stateless ones a
+    /// Every request to the runner (through swarmd) is built here: the app's own calls, and the stateless ones a
     /// notification action makes in the background with the saved address and token.
     nonisolated static func makeRequest(base: String, token: String, _ path: String, method: String = "GET",
                                         body: Data? = nil, timeout: TimeInterval) throws -> URLRequest {
@@ -120,14 +120,66 @@ struct API {
         }
     }
 
+    /// Every REST call, also into the bug report's ring (`Trace`).
+    private func load(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        let start = Date()
+        let method = req.httpMethod ?? "GET"
+        let path = String((req.url.map { $0.path + ($0.query.map { "?" + $0 } ?? "") } ?? "").prefix(160))
+        // A request still out after a second goes into the ring too: one in flight when a bug report is
+        // taken would otherwise not show at all (app-bugs#4: the new chat's POST waited 9 s, unseen).
+        let waiting = Task.detached {
+            try await Task.sleep(for: .seconds(1))
+            Trace.log("http_wait", ["method": method, "path": path])
+        }
+        defer { waiting.cancel() }
+        do {
+            let (data, response) = try await Self.restSession.data(for: req)
+            Trace.log("http", ["method": method, "path": path, "status": (response as? HTTPURLResponse)?.statusCode ?? 0,
+                               "ms": Date().timeIntervalSince(start) * 1000, "bytes": data.count])
+            return (data, response)
+        } catch {
+            Trace.log("http", ["method": method, "path": path, "ms": Date().timeIntervalSince(start) * 1000,
+                               "error": String(describing: error).prefix(200).description])
+            throw error
+        }
+    }
+
     func get<T: Decodable & Sendable>(_ path: String, as: T.Type = T.self, timeout: TimeInterval = 60) async throws -> T {
-        let (data, response) = try await Self.restSession.data(for: request(path, timeout: timeout))
+        let (data, response) = try await load(request(path, timeout: timeout))
         try Self.check(data, response)
-        return try await Self.decode(T.self, from: data)
+        do {
+            return try await Self.decode(T.self, from: data)
+        } catch let error as DecodingError {
+            Self.reportDecode(error, path: path, data: data, response: response)
+            throw error
+        }
+    }
+
+    /// A body that would not decode: which request, which key and what came back, since
+    /// "The data couldn't be read because it isn't in the correct format" alone says nothing.
+    nonisolated static func reportDecode(_ error: DecodingError, path: String, data: Data, response: URLResponse) {
+        var key = "", why = ""
+        switch error {
+        case .typeMismatch(_, let c), .valueNotFound(_, let c), .dataCorrupted(let c):
+            key = c.codingPath.map { $0.intValue.map(String.init) ?? $0.stringValue }.joined(separator: ".")
+            why = c.debugDescription
+        case .keyNotFound(let k, let c):
+            key = (c.codingPath + [k]).map { $0.intValue.map(String.init) ?? $0.stringValue }.joined(separator: ".")
+            why = c.debugDescription
+        @unknown default:
+            why = String(describing: error)
+        }
+        let http = response as? HTTPURLResponse
+        let row: [String: Any] = [
+            "path": String(path.prefix(160)), "key": key, "why": String(why.prefix(300)),
+            "status": http?.statusCode ?? 0, "type": http?.value(forHTTPHeaderField: "Content-Type") ?? "",
+            "bytes": data.count, "head": String(decoding: data.prefix(200), as: UTF8.self),
+        ]
+        Telemetry.log("decode_error", row)
     }
 
     func data(_ path: String, timeout: TimeInterval = 60) async throws -> Data {
-        let (data, response) = try await Self.restSession.data(for: request(path, timeout: timeout))
+        let (data, response) = try await load(request(path, timeout: timeout))
         try Self.check(data, response)
         return data
     }
@@ -140,14 +192,14 @@ struct API {
 
     @discardableResult
     func postRaw(_ path: String, body: Data, timeout: TimeInterval = 60) async throws -> Data {
-        let (data, response) = try await Self.restSession.data(for: request(path, method: "POST", body: body, timeout: timeout))
+        let (data, response) = try await load(request(path, method: "POST", body: body, timeout: timeout))
         try Self.check(data, response)
         return data
     }
 
     @discardableResult
     func delete(_ path: String, timeout: TimeInterval = 30) async throws -> Data {
-        let (data, response) = try await Self.restSession.data(for: request(path, method: "DELETE", timeout: timeout))
+        let (data, response) = try await load(request(path, method: "DELETE", timeout: timeout))
         try Self.check(data, response)
         return data
     }
@@ -181,7 +233,12 @@ struct API {
         if let wrapped = try? await Self.decode(Wrapped.self, from: raw) {
             return wrapped.swarm
         }
-        return try await Self.decode(SwarmDetail.self, from: raw)
+        do {
+            return try await Self.decode(SwarmDetail.self, from: raw)
+        } catch let error as DecodingError {
+            Self.reportDecode(error, path: "/v1/swarms/\(coord)", data: raw, response: URLResponse())
+            throw error
+        }
     }
 
     func meta() async throws -> Meta { try await get("/v1/meta") }
@@ -200,7 +257,12 @@ struct API {
         if let model { body["model"] = model }
         if !attachments.isEmpty { body["attachments"] = Self.encode(attachments) }
         let data = try await post("/v1/sessions", body, timeout: 300)
-        return try await Self.decode(R.self, from: data).session
+        do {
+            return try await Self.decode(R.self, from: data).session
+        } catch let error as DecodingError {
+            Self.reportDecode(error, path: "POST /v1/sessions", data: data, response: URLResponse())
+            throw error
+        }
     }
 
     /// Returns the message as the runner holds it: queued behind the running turn, or handed to the agent.
@@ -361,6 +423,10 @@ struct API {
         return try await Self.decode(AgyConfig.self, from: data)
     }
 
+    func setPrefs(_ prefs: [String: Any]) async throws {
+        try await post("/v1/prefs", prefs, timeout: 15)
+    }
+
     private static func encodeRelPath(_ relPath: String) -> String {
         relPath
             .split(separator: "/", omittingEmptySubsequences: false)
@@ -377,7 +443,7 @@ struct API {
         return try await get("/v1/sessions/\(sessionID)/artifacts/\(encoded)", as: ArtifactDetailResponse.self)
     }
 
-    /// A text file on the runner's Mac, for a `file://` link in an answer.
+    /// A text file on the work Mac, for a `file://` link in an answer.
     func localFile(_ path: String) async throws -> LocalFile {
         var allowed = CharacterSet.urlQueryAllowed
         allowed.remove(charactersIn: "&+=#?")
@@ -452,6 +518,10 @@ struct API {
                             }
                             eventName = nil
                             events += 1
+                            Trace.log("sse", ["type": event.type ?? "", "seq": event.seq ?? -1, "session": event.session ?? "",
+                                              "upsert": event.upsert?.count ?? 0, "remove": event.remove?.count ?? 0,
+                                              "working": event.state.map { $0.working } ?? NSNull(),
+                                              "members": event.members?.map { "\($0.name):\($0.state)" } ?? []])
                             continuation.yield(event)
                         }
                     }
@@ -465,4 +535,6 @@ struct API {
             continuation.onTermination = { _ in task.cancel() }
         }
     }
+
+
 }

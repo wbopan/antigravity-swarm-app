@@ -3,7 +3,7 @@ import os
 import UIKit
 
 /// Timings and failures the app sees, sent to the runner's `POST /v1/telemetry` in batches and kept
-/// there 15 days (`~/.local/share/agentix/telemetry.db` on the runner's Mac). Events that cannot be sent
+/// there 15 days (`~/.local/share/agentix/telemetry.db`). Events that cannot be sent
 /// wait in memory (at most 2000) and go with the next batch after exponential backoff.
 @MainActor
 final class Telemetry {
@@ -16,13 +16,15 @@ final class Telemetry {
     private var timer: Timer?
     var api: (@MainActor () -> API)?
 
-    private let device: String = {
+    private let device = Telemetry.device
+
+    static var device: String {
 #if targetEnvironment(macCatalyst)
         "mac"
 #else
         UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
 #endif
-    }()
+    }
     private let build = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
 
     private init() {
@@ -40,6 +42,7 @@ final class Telemetry {
         if let session { e["session"] = session }
         if let ms { e["ms"] = (ms * 10).rounded() / 10 }
         let event = e as [String: Any]
+        Trace.log(kind, event)
         let box = Box(event)
         Task { @MainActor in Telemetry.shared.add([box.value]) }
     }

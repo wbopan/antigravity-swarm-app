@@ -1,8 +1,8 @@
 import SwiftUI
 
 // iPad and Mac: a two-level right pane beside any conversation (Swarm or single chat).
-// Level 1 is native SwiftUI `PaneOverviewView` (Attention -> Swarm map -> Agents + Stopped Agents -> Activity -> Artifacts -> Webpages, optional sections omitted when empty).
-// Level 2 is the selected subpage (Board, Worker Agent, Webpage, Artifact, Reel or File) under a single-row
+// Level 1 is native SwiftUI `PaneOverviewView` (Attention -> Plan -> Agents + Archived -> Activity -> Artifacts -> Webpages -> Remote Desktop, optional sections omitted when empty).
+// Level 2 is the selected subpage (Board, Worker Agent, Webpage, or Remote Desktop) under a single-row
 // floating Safari-style top bar (`PaneSafariBar`).
 //
 // Hard rule: never apply `.clipped()` to `SwarmPane` (zeros iPad WKWebView bottom safe area).
@@ -76,6 +76,7 @@ struct SplitDetail<Content: View>: View {
     }
 
     var body: some View {
+        let _ = Perf.count("body.SplitDetail")
         GeometryReader { geo in
             let swarm = nav.active.flatMap { model.swarm(for: $0) }
             let scopeID = nav.active
@@ -124,8 +125,9 @@ struct SplitDetail<Content: View>: View {
                 switch nav.pane {
                 case .members, .board:
                     return nil
+                    return 0
                 case .member, .web, .artifact, .reel, .file:
-                    return 36
+                    return Space.edgeSwipe
                 }
             }()
 
@@ -294,6 +296,7 @@ struct SplitDetail<Content: View>: View {
                         HStack {
                             Spacer(minLength: 0)
                             PaneSidebarToggle(
+                                darkSurface: false,
                                 statusColor: closedStatusColor,
                                 titlebarInteractive: !over || overlayProgress < 0.05
                             )
@@ -804,6 +807,12 @@ private struct WindowTopSafeAreaObserver: UIViewRepresentable {
 /// (agent beside content) when the window has room for three.
 enum PaneColumn { case single, agent, content }
 
+/// What a pane shows as a whole, for its page transition.
+private struct PaneFace: Equatable {
+    let scope: String
+    let shown: Nav.Pane
+}
+
 struct SwarmPane: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
@@ -823,10 +832,13 @@ struct SwarmPane: View {
     @State private var artifactReload = 0
     @State private var fileReload = 0
 
-    /// Content scrolls under the bar everywhere except a web page (which starts below the bar).
+    /// Content scrolls under the bar everywhere except a remote screen and a web page (which
+    /// starts below the bar).
     private var showsTopEdge: Bool {
-        if case .web = shown { return false }
-        return true
+        switch shown {
+        case .web: return false
+        default: return true
+        }
     }
 
     private var effectiveBarHeight: CGFloat {
@@ -853,9 +865,13 @@ struct SwarmPane: View {
     }
 
     var body: some View {
+        let _ = Perf.count("body.SwarmPane")
         ZStack(alignment: .top) {
-            content
+            ZStack { content }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // The pane's pages (Overview, Board, a worker, a web page, a file) and another
+                // chat's Overview replace each other in one frame: the old one fades out over it.
+                .fadeSwap(PaneFace(scope: scopeID, shown: shown), top: topSafeInset + effectiveBarHeight)
             if showsTopEdge {
                 TopEdgeBlur(depth: effectiveBarHeight + 22)
             }
@@ -1021,6 +1037,7 @@ private struct MemberPane: View {
     }
 
     var body: some View {
+        let _ = Perf.count("body.MemberPane")
         ChatView(sessionID: conversation, sharedHost: nav.paneHost, inPane: true)
             .onAppear { applyInsets() }
             .onChange(of: conversation) { _, _ in applyInsets() }

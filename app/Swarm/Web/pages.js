@@ -1,5 +1,5 @@
-// The Instructions and Plugins pages. The app hosts this page under its native header and talks to it
-// through `window.Page` (init, setTheme, command, reply) and the `page` message handler:
+// The Memory and Plugins pages. The app hosts this page under its native header and talks to it
+// through `window.Page` (init, setTheme, setTab, command, reply) and the `page` message handler:
 // {op: "api"} proxies one the runner request, {op: "detail"} tells the header a detail was pushed
 // (narrow windows), {op: "copy"} copies text.
 (() => {
@@ -7,19 +7,30 @@
 
   // ---- Icons (stroke 1.8, 24 grid) ---------------------------------------------------------------
   const P = {
+    brain: '<path d="M9.5 4.5A2.5 2.5 0 0 0 7 7a2.6 2.6 0 0 0-2.3 3.7A2.7 2.7 0 0 0 5.5 15.5 2.6 2.6 0 0 0 9 18.6a2 2 0 0 0 3 .9V6a2 2 0 0 0-2.5-1.5Z"/><path d="M14.5 4.5A2.5 2.5 0 0 1 17 7a2.6 2.6 0 0 1 2.3 3.7 2.7 2.7 0 0 1-.8 4.8A2.6 2.6 0 0 1 15 18.6a2 2 0 0 1-3 .9"/>',
     puzzle: '<path d="M10 4.5a2 2 0 1 1 4 0V6h3.5a1 1 0 0 1 1 1v3.5H17a2 2 0 1 0 0 4h1.5V18a1 1 0 0 1-1 1H14v-1.5a2 2 0 1 0-4 0V19H6.5a1 1 0 0 1-1-1v-3.5H7a2 2 0 1 0 0-4H5.5V7a1 1 0 0 1 1-1H10Z"/>',
     search: '<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
     chev: '<path d="m9 6 6 6-6 6"/>',
     chevd: '<path d="m6 9 6 6 6-6"/>',
     clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+    pencil: '<path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16Z"/><path d="m13.5 6.5 4 4"/>',
+    undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
     redo: '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v4.5h-4.5"/>',
     doc: '<path d="M7 3.5h6.5L18 8v12.5H7Z"/><path d="M13 3.5V8.5h5"/>',
+    folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2H10l2 2h6.5a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"/>',
+    person: '<circle cx="12" cy="8.5" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/>',
+    spark: '<path d="M12 3.5 13.8 10 20.5 12l-6.7 2L12 20.5 10.2 14 3.5 12l6.7-2Z"/>',
     check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
     warn: '<path d="M12 4 21 19.5H3Z"/><path d="M12 10v4.5M12 17.2v.3"/>',
     more: '<circle cx="6" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="18" cy="12" r="1.3"/>',
+    terminal: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="m7.5 9.5 3 2.5-3 2.5M12.5 15h4"/>',
     book: '<path d="M5 4.5h9.5a2 2 0 0 1 2 2v13H7a2 2 0 0 1-2-2Z"/><path d="M5 17.5a2 2 0 0 1 2-2h9.5"/>',
+    chat: '<path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 19 17h-7l-4.5 3.5V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5Z"/>',
+    minus: '<path d="M5 12h14"/>',
     trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/>',
     copy: '<rect x="8" y="8" width="11.5" height="11.5" rx="2"/><path d="M5 15.5V6a1.5 1.5 0 0 1 1.5-1.5H16"/>',
+    x: '<path d="m7 7 10 10M17 7 7 17"/>',
     bolt: '<path d="M13 3.5 5.5 13.5H12l-1 7 7.5-10H12Z"/>',
   };
   const ic = (name, size = 16, color = "currentColor", sw = 1.8) =>
@@ -32,12 +43,17 @@
 
   // ---- State ------------------------------------------------------------------------------------
   const S = {
-    page: "instructions",
+    page: "memory",
+    tab: "activity",
     platform: "ios",
     narrow: false,
     pushed: false,
     launch: {},
-    query: "", searching: false,
+    // memory
+    changes: null, stamps: null, files: null, memError: null,
+    filter: "all", query: "", searching: false,
+    change: null, file: null, openFolders: new Set(), editing: null, mdEdit: false, showHistory: false,
+    fileHistory: {}, newFile: null,
     // instructions
     global: null, rules: null, ruleMax: 0, rule: null, ruleBodies: {}, insError: null, newRule: null, saveState: "",
     // plugins
@@ -75,6 +91,7 @@
 
   // ---- Time and numbers -------------------------------------------------------------------------
   const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const DAY = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
   const pad = (n) => String(n).padStart(2, "0");
   const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
   const daysAgo = (d) => Math.round((startOfDay(new Date()) - startOfDay(d)) / 86400000);
@@ -86,10 +103,174 @@
     const d = toDate(v), n = daysAgo(d);
     return n === 0 ? hm(d) : n === 1 ? "Yesterday" : md(d);
   }
+  function long(v) {    // "Today at 14:02", "Yesterday at 9:15", "Nov 26 at 9:15"
+    const d = toDate(v), n = daysAgo(d);
+    return `${n === 0 ? "Today" : n === 1 ? "Yesterday" : md(d)} at ${hm(d)}`;
+  }
+  function dayLabel(d) {
+    const n = daysAgo(d);
+    return n === 0 ? "Today" : n === 1 ? "Yesterday" : `${DAY[d.getDay()]}, ${md(d)}`;
+  }
   const kfmt = (n) => (n == null ? "" : n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}K` : String(n));
   const secs = (s) => (s == null ? "" : s < 10 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`);
   const tokensOf = (bytes) => Math.round(bytes / 4);
   const utf8 = (s) => new TextEncoder().encode(s || "").length;
+
+  // ---- Writers ----------------------------------------------------------------------------------
+  const WRITERS = {
+    sidecar: { key: "agent", name: "Memory agent", color: "#af52de", icon: "spark" },
+    agentix: { key: "you", name: "You", color: "#007aff", icon: "person" },
+    claude: { key: "claude", name: "claude.ai", color: "#d97757", icon: "chat" },
+    "claude-ai": { key: "claude", name: "claude.ai", color: "#d97757", icon: "chat" },
+    mcp: { key: "chat", name: "Agent", color: "#34c759", icon: "chat" },
+    "claude-code": { key: "claude", name: "Claude Code", color: "#d97757", icon: "terminal" },
+  };
+  // Commits made straight in the repo ("SPEC: …", syncs) have no known surface: they read as Other.
+  const writer = (surface) => WRITERS[surface] || { key: "other", name: "Other", color: "#8e8e93", icon: "doc" };
+  const avatar = (w, size) =>
+    `<span class="av" style="width:${size}px;height:${size}px;background:${w.color}">${ic(w.icon, Math.round(size * 0.55), "#fff", 2)}</span>`;
+
+  // ---- Memory model -----------------------------------------------------------------------------
+  function parseChange(c) {
+    const m = /^([\w-]+):\s*(\S*)/.exec(c.message || "");
+    const surface = m && WRITERS[m[1]] ? m[1] : "";
+    const f = (c.files || [])[0] || { path: "", status: "", patch: "" };
+    const ops = ["write", "edit", "delete", "append", "revert", "create"];
+    const op = surface && ops.includes(m[2]) ? m[2] : f.status === "added" ? "write" : f.status === "removed" ? "delete" : "edit";
+    return { ...c, surface, w: writer(surface), op, path: f.path, at: new Date(c.date) };
+  }
+  function prettyName(path) {
+    const base = (path.split("/").pop() || path).replace(/\.md$/, "");
+    const words = base.replace(/[-_]+/g, " ").trim();
+    return words ? words[0].toUpperCase() + words.slice(1) : base;
+  }
+  function frontmatter(text) {
+    const lines = (text || "").split("\n");
+    const out = { front: [], body: lines, fields: {} };
+    if (lines[0] === "---") {
+      const end = lines.indexOf("---", 1);
+      if (end > 0) {
+        out.front = lines.slice(1, end);
+        out.body = lines.slice(end + 1);
+        for (const l of out.front) {
+          const k = /^([\w-]+):\s*(.*)$/.exec(l);
+          if (k) out.fields[k[1]] = k[2].replace(/^"|"$/g, "");
+        }
+      }
+    }
+    return out;
+  }
+  const joinDoc = (d) => (d.front.length ? ["---", ...d.front, "---", ...d.body] : d.body).join("\n");
+  function fact(line) {   // "- [stated] text" → {tag, text}
+    let s = line.replace(/^- /, "");
+    let tag = "";
+    const m = /^\[([^\]]+)\]\s*/.exec(s);
+    if (m) { tag = m[1]; s = s.slice(m[0].length); }
+    return { tag, text: s };
+  }
+  const plain = (line) => (line.startsWith("- ") ? fact(line).text : line.replace(/^#+\s*/, ""));
+  function patchLines(patch) {
+    return (patch || "").split("\n").filter((l) => l && !l.startsWith("\\ No newline") && !l.startsWith("+++") && !l.startsWith("---"));
+  }
+  function gist(c) {
+    const f = (c.files || [])[0];
+    if (!f) return "";
+    if (f.status === "added") {
+      const file = fileAt(f.path);
+      const desc = file ? frontmatter(file.content).fields.description : "";
+      return `New file${desc ? ": " + desc : ""}`;
+    }
+    if (f.status === "removed") return "Deleted the file";
+    const lines = patchLines(f.patch);
+    const pick = (mark) => {
+      const ch = lines.filter((l) => l[0] === mark && l.length > 3);
+      return ch.find((l) => l.slice(1).startsWith("- ")) || ch.find((l) => !l.slice(1).startsWith("#") && !/^[\w-]+:/.test(l.slice(1))) || ch[0];
+    };
+    const add = pick("+"), del = pick("-");
+    const verb = c.op === "revert" ? "Reverted" : add && del ? "Edited" : add ? "Added" : del ? "Removed" : "Edited";
+    const line = add || del;
+    return line ? `${verb}: ${plain(line.slice(1))}` : verb;
+  }
+  const fileAt = (path) => (S.files || []).find((f) => f.path === path);
+  const lastChange = (path) => (S.changes || []).find((c) => c.path === path);
+  function addedToday(path) {   // fact lines a change added today
+    const out = new Set();
+    for (const c of S.changes || []) {
+      if (daysAgo(c.at) !== 0) continue;
+      for (const f of c.files || []) if (f.path === path) for (const l of patchLines(f.patch)) if (l[0] === "+") out.add(l.slice(1));
+    }
+    return out;
+  }
+
+  async function loadMemory() {
+    try {
+      const [h, f, a] = await Promise.all([
+        get("/v1/memory/history?limit=100"),
+        get("/v1/memory/files"),
+        get("/v1/memory/activity").catch(() => null),
+      ]);
+      S.files = (f.files || []).filter((x) => x.path.endsWith(".md") && x.path !== "SPEC.md" && x.path !== "README.md");
+      S.changes = (h.changes || []).map(parseChange);
+      S.stamps = a ? (a.commits || []).map((s) => ({ at: new Date(s.date), w: writer(s.surface) })) : S.changes.map((c) => ({ at: c.at, w: c.w }));
+      S.memError = null;
+      if (S.change) S.change = S.changes.find((c) => c.sha === S.change.sha) || S.change;
+    } catch (e) {
+      S.memError = e.message;
+    }
+    render();
+  }
+
+  async function reloadHistory() {
+    try {
+      const h = await get("/v1/memory/history?limit=100");
+      S.changes = (h.changes || []).map(parseChange);
+      S.fileHistory = {};
+    } catch (_) { /* keep the old list */ }
+  }
+
+  function applyFile(path, file) {
+    S.files = (S.files || []).filter((f) => f.path !== path);
+    if (file) S.files.push(file);
+    S.files.sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  async function writeFile(path, content, version) {
+    try {
+      const r = await api("POST", "/v1/memory/write", { path, content, if_version: version });
+      applyFile(path, r && r.file);
+      await reloadHistory();
+      render();
+      return true;
+    } catch (e) {
+      if (e.status === 409) {
+        try { S.files = ((await get("/v1/memory/files")).files || []).filter((x) => x.path.endsWith(".md")); } catch (_) { /* ignore */ }
+        toast("This file changed since it was opened. It has been reloaded.");
+      } else toast(e.message);
+      render();
+      return false;
+    }
+  }
+
+  async function revert(c) {
+    try {
+      const r = await api("POST", "/v1/memory/revert", { path: c.path, parent: c.parent });
+      applyFile(c.path, r && r.file);
+      await reloadHistory();
+      S.change = S.changes[0] && S.changes[0].path === c.path ? S.changes[0] : S.change;
+      toast(`Reverted ${prettyName(c.path)}`);
+    } catch (e) { toast(e.message); }
+    render();
+  }
+
+  async function fileHistory(path) {
+    if (S.fileHistory[path]) return;
+    S.fileHistory[path] = (S.changes || []).filter((c) => c.path === path);
+    try {
+      const h = await get(`/v1/memory/history?limit=30&path=${encodeURIComponent(path)}`);
+      S.fileHistory[path] = (h.changes || []).map(parseChange);
+      render();
+    } catch (_) { /* the loaded changes stay */ }
+  }
 
   // ---- Instructions model -----------------------------------------------------------------------
   const RULE_COLORS = ["#007aff", "#5ac8fa", "#34c759", "#ff9500", "#af52de", "#ff2d55", "#5856d6", "#a2845e"];
@@ -268,7 +449,20 @@
   const closeMenu = () => { const m = $(".menu"); if (m) m.remove(); };
   const rbtn = (icon, label, act, on) => `<button class="rbtn${on ? " on" : ""}" aria-label="${esc(label)}" title="${esc(label)}" data-act="${act}">${ic(icon, 16)}</button>`;
   const empty = (title, sub) => `<div class="empty"><span class="big">${esc(title)}</span>${sub ? `<span>${esc(sub)}</span>` : ""}</div>`;
-  const loading = () => `<div class="empty"><div class="spinner"></div></div>`;
+  // Page transitions (DESIGN.md): the spinner shows only after --t-wait, and what replaces it fades in.
+  const LOADING = `<div class="empty waits">`;
+  const loading = () => `${LOADING}<div class="spinner"></div></div>`;
+  function put(el, html) {
+    const was = !!el.firstElementChild && el.firstElementChild.classList.contains("waits");
+    const is = html.startsWith(LOADING);
+    if (was && is) return; // still loading: the spinner's wait is not started again
+    keepFocus(() => { el.innerHTML = html; });
+    if (was) {
+      el.classList.remove("arrive");
+      void el.offsetWidth;
+      el.classList.add("arrive");
+    }
+  }
 
   function pushDetail(title) {
     if (!S.narrow) return;
@@ -281,6 +475,188 @@
     S.pushed = false;
     document.body.classList.remove("pushed");
     post({ op: "detail", title: null });
+    S.editing = null;
+    S.mdEdit = false;
+  }
+
+  // ---- Render: Memory activity ------------------------------------------------------------------
+  function visibleChanges() {
+    const q = S.query.trim().toLowerCase();
+    return (S.changes || []).filter((c) => {
+      if (S.filter !== "all" && c.w.name !== S.filter) return false;
+      if (!q) return true;
+      return c.path.toLowerCase().includes(q) || (c.files || []).some((f) => (f.patch || "").toLowerCase().includes(q));
+    });
+  }
+  function summaryCard() {
+    const stamps = S.stamps || [];
+    const today = stamps.filter((s) => daysAgo(s.at) === 0);
+    const by = new Map();
+    for (const s of today) by.set(s.w.name, { w: s.w, n: (by.get(s.w.name)?.n || 0) + 1 });
+    const chips = [...by.values()].sort((a, b) => b.n - a.n).map((x) => `<span class="chip ${x.w.key}">${esc(x.w.name)} ${x.n}</span>`).join("");
+    const counts = Array.from({ length: 14 }, (_, i) => stamps.filter((s) => daysAgo(s.at) === 13 - i).length);
+    const max = Math.max(1, ...counts);
+    const h = S.narrow ? 52 : 64, w = S.narrow ? 140 : 168;
+    const bars = counts.map((n, i) => `<span class="${i === 13 ? "today" : ""}" style="height:${Math.max(2, Math.round((h * n) / max))}px"></span>`).join("");
+    const first = new Date(Date.now() - 13 * 86400000);
+    const barsHtml = `<div style="flex:none;width:${w}px"><div class="bars" style="height:${h}px" role="img" aria-label="Changes in the last 14 days">${bars}</div>${S.narrow ? "" : `<div class="bars-axis"><span>${md(first)}</span><span>Today</span></div>`}</div>`;
+    const big = `<div class="sum-big"><b>${today.length}</b><span>${today.length === 1 ? "change" : "changes"}</span></div>`;
+    if (S.narrow) {
+      return `<div class="sum-card"><div style="display:flex;justify-content:space-between;align-items:flex-end;gap:12px"><div class="left" style="gap:6px"><span class="sum-label">Today</span>${big}</div>${barsHtml}</div>${chips ? `<div class="chips">${chips}</div>` : ""}</div>`;
+    }
+    return `<div class="sum-card"><div class="left"><span class="sum-label">Today</span>${big}${chips ? `<div class="chips">${chips}</div>` : ""}</div>${barsHtml}</div>`;
+  }
+  function renderActivity() {
+    if (!S.changes) return S.memError ? empty("Memory Unavailable", S.memError) : loading();
+    const writers = new Map();
+    for (const c of S.changes) writers.set(c.w.name, (writers.get(c.w.name) || 0) + 1);
+    const pills = ["all", ...[...writers.entries()].sort((a, b) => b[1] - a[1]).map((x) => x[0])]
+      .map((k) => `<button class="pill${S.filter === k ? " on" : ""}" data-act="filter" data-v="${esc(k)}">${k === "all" ? "All" : esc(k)}</button>`).join("");
+    const rows = visibleChanges();
+    let groups = "", cur = null, buf = [];
+    const flush = () => { if (cur) groups += `<div class="group-h">${esc(cur)}</div><div class="mrows grp">${buf.join("")}</div>`; buf = []; };
+    for (const c of rows) {
+      const label = dayLabel(c.at);
+      if (label !== cur) { flush(); cur = label; }
+      const on = S.change && S.change.sha === c.sha && !S.narrow;
+      buf.push(`<div class="mrow${on ? " on" : ""}" data-act="change" data-v="${c.sha}">${avatar(c.w, S.narrow ? 32 : 26)}<div class="body"><div class="top"><span class="t">${esc(prettyName(c.path))}</span><span class="time">${hm(c.at)}</span></div><div class="pre">${esc(gist(c))}</div></div></div>`);
+    }
+    flush();
+    const search = S.searching ? `<label class="search">${ic("search", 14)}<input id="q" type="search" placeholder="Search changes" value="${esc(S.query)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>` : "";
+    return `<div class="list-inner">${search}${summaryCard()}<div class="pills">${pills}</div><div>${groups || `<div class="empty" style="padding:40px 0">No Changes</div>`}</div></div>`;
+  }
+
+  function diffHtml(f) {
+    const lines = patchLines(f.patch);
+    let body = "";
+    if (!lines.length) body = `<div class="dnote">${f.status === "removed" ? "File deleted" : "No text changes"}</div>`;
+    else {
+      let first = true;
+      for (const l of lines) {
+        if (l.startsWith("@@")) { if (!first) body += `<div class="dgap"></div>`; continue; }
+        first = false;
+        const mark = l[0], raw = l.slice(1);
+        const kind = mark === "+" ? "add" : mark === "-" ? "del" : "ctx";
+        const head = raw.trim().startsWith("#");
+        if (kind === "ctx" && !raw.trim()) continue;
+        body += `<div class="dl ${kind}${head ? " h" : ""}"><span class="s">${mark === "+" ? "+" : mark === "-" ? "−" : ""}</span><span class="x sel-text">${esc(plain(raw))}</span></div>`;
+      }
+    }
+    return `<div class="box diff"><div class="ph">${esc(f.path)}</div>${body}</div>`;
+  }
+  function histRows(list, currentSha, act) {
+    return list.map((c) => `<div class="hrow${c.sha === currentSha ? " on" : ""}" data-act="${act}" data-v="${c.sha}" data-path="${esc(c.path)}">${avatar(c.w, S.narrow ? 28 : 20)}<span class="t">${esc(gist(c))}</span><span class="d">${esc(short(c.at))}</span></div>`).join("");
+  }
+  function renderChange() {
+    const c = S.change;
+    if (!c) return empty("No Change Selected");
+    fileHistory(c.path);
+    const earlier = (S.fileHistory[c.path] || []).filter((x) => x.sha !== c.sha);
+    const exists = !!fileAt(c.path);
+    return `<div class="pane-head">${ic("doc", 16, "var(--ink3)")}<span class="title">${esc(prettyName(c.path))}</span>${rbtn("clock", "File history", "scroll-history")}${rbtn("more", "More", "change-more")}</div>
+<div class="scroll"><div class="pane-body">
+<div class="who">${avatar(c.w, S.narrow ? 40 : 30)}<div style="display:flex;flex-direction:column;gap:1px"><span class="n">${esc(c.w.name)}</span><span class="d">${esc(long(c.at))}</span></div></div>
+${(c.files || []).map(diffHtml).join("")}
+<div class="actions"><button class="pbtn red" data-act="revert" ${c.parent ? "" : "disabled"}>${ic("undo", 13, "currentColor", 2)}Revert</button>${exists ? `<button class="pbtn" data-act="edit-file" data-v="${esc(c.path)}">${ic("pencil", 13, "currentColor", 2)}Edit</button><button class="pbtn" data-act="open-file" data-v="${esc(c.path)}">${ic("doc", 13, "currentColor", 2)}Open File</button>` : ""}</div>
+${earlier.length ? `<div id="history"><div class="hist-h">Earlier in this file</div><div class="grp">${histRows(earlier.slice(0, 12), "", "change")}</div></div>` : ""}
+</div></div>`;
+  }
+
+  // ---- Render: Memory wiki ----------------------------------------------------------------------
+  function fileRow(f, indent) {
+    const fm = frontmatter(f.content);
+    const last = lastChange(f.path);
+    const isNew = last && daysAgo(last.at) === 0;
+    const on = S.file === f.path && !S.narrow;
+    return `<div class="frow${on ? " on" : ""}" data-act="file" data-v="${esc(f.path)}" style="${indent && !S.narrow ? "padding-left:30px" : ""}"><span class="dot${isNew ? " new" : ""}"${isNew ? ' aria-label="Changed today"' : ""}></span>${ic("doc", 15, "var(--ink3)")}<div class="body"><span class="n">${esc(prettyName(f.path))}</span>${fm.fields.description ? `<span class="s">${esc(fm.fields.description)}</span>` : ""}</div><span class="time">${last ? esc(short(last.at)) : ""}</span>${ic("chev", 13, "var(--chev)", 2.2).replace("<svg", '<svg class="chev"')}</div>`;
+  }
+  function renderWiki() {
+    if (!S.files) return S.memError ? empty("Memory Unavailable", S.memError) : loading();
+    const q = S.query.trim().toLowerCase();
+    const shown = S.files.filter((f) => !q || f.path.toLowerCase().includes(q) || f.content.toLowerCase().includes(q));
+    const top = shown.filter((f) => !f.path.includes("/"));
+    const folders = new Map();
+    for (const f of shown) if (f.path.includes("/")) {
+      const k = f.path.slice(0, f.path.indexOf("/"));
+      if (!folders.has(k)) folders.set(k, []);
+      folders.get(k).push(f);
+    }
+    let html = top.map((f) => fileRow(f, false)).join("");
+    for (const [k, list] of [...folders.entries()].sort()) {
+      const open = q || S.openFolders.has(k);
+      html += `<div class="folder" data-act="folder" data-v="${esc(k)}">${ic(open ? "chevd" : "chev", 12, "var(--ink3)", 2.2)}${ic("folder", 16, "var(--blue)")}<span class="n">${esc(prettyName(k))}</span><span class="c">${list.length}</span></div>`;
+      if (open) html += list.map((f) => fileRow(f, true)).join("");
+    }
+    const newRow = S.newFile != null ? `<div class="newrow"><input id="newfile" placeholder="topics/name.md" value="${esc(S.newFile)}" autocapitalize="off" autocomplete="off" spellcheck="false"><button class="pbtn small primary" data-act="create-file">Create</button><button class="pbtn small" data-act="cancel-new">Cancel</button></div>` : "";
+    return `<div class="list-inner" style="gap:2px">
+<label class="search" style="margin-bottom:8px">${ic("search", 14)}<input id="q" type="search" placeholder="Search ${S.files.length} files" value="${esc(S.query)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+${newRow}<div class="wiki-list grp">${html || `<div class="empty" style="padding:40px 0">No Files</div>`}</div></div>`;
+  }
+
+  function blocks(body) {
+    const out = [{ title: "", lines: [] }];
+    body.forEach((l, i) => {
+      const t = l.trim();
+      if (t.startsWith("#")) out.push({ title: t.replace(/^#+\s*/, ""), lines: [] });
+      else if (t) out[out.length - 1].lines.push(i);
+    });
+    return out.filter((b) => b.lines.length);
+  }
+  const TAGS = ["stated", "inferred", "observed"];
+  function factRow(f, doc, i, fresh) {
+    const line = doc.body[i];
+    if (S.editing && S.editing.path === f.path && S.editing.line === i) return editRow(S.editing);
+    if (!line.startsWith("- ")) return `<div class="fact"><div class="body"><span class="t plain sel-text">${esc(line)}</span></div></div>`;
+    const x = fact(line);
+    const chips = (x.tag ? `<span class="chip grey">${esc(x.tag)}</span>` : "") + (fresh.has(line) ? `<span class="chip agent">New today</span>` : "");
+    return `<div class="fact" data-act="edit-fact" data-v="${i}"><div class="body"><span class="t sel-text">${esc(x.text)}</span>${chips ? `<div class="chips">${chips}</div>` : ""}</div><div class="acts"><button aria-label="Edit" data-act="edit-fact" data-v="${i}">${ic("pencil", 14)}</button><button aria-label="Delete" data-act="del-fact" data-v="${i}">${ic("minus", 14)}</button></div></div>`;
+  }
+  function editRow(e) {
+    const tags = [...new Set([...TAGS, e.tag].filter(Boolean))];
+    return `<div class="fact editing"><div class="editbox"><textarea id="factedit" rows="2" placeholder="Fact">${esc(e.text)}</textarea></div>
+<div class="edit-row"><div class="tags">${tags.map((t) => `<button class="${t === e.tag ? "on" : ""}" data-act="fact-tag" data-v="${esc(t)}">${esc(t)}</button>`).join("")}</div><button class="pbtn small" data-act="fact-cancel">Cancel</button><button class="pbtn small primary" data-act="fact-save">Save</button></div></div>`;
+  }
+  function renderFile() {
+    const f = S.file && fileAt(S.file);
+    if (!f) return empty(S.file ? "File Deleted" : "No File Selected");
+    const doc = frontmatter(f.content);
+    const last = lastChange(f.path);
+    const head = `<div class="pane-head"><span class="path">${esc(f.path)}</span>${rbtn("clock", "File history", "toggle-history", S.showHistory)}${rbtn("terminal", "Edit as Markdown", "md-edit", S.mdEdit)}${rbtn("more", "More", "file-more")}</div>`;
+    if (S.mdEdit) {
+      return `${head}<div class="mdedit"><textarea id="mdtext" spellcheck="false" autocapitalize="off">${esc(f.content)}</textarea></div>
+<div class="pane-foot"><span>${esc(f.path)}</span><span style="gap:8px"><button class="pbtn small" data-act="md-cancel">Cancel</button><button class="pbtn small primary" data-act="md-save">Save</button></span></div>`;
+    }
+    const facts = doc.body.filter((l) => l.startsWith("- ")).length;
+    const fresh = addedToday(f.path);
+    const bl = blocks(doc.body);
+    let sections = bl.map((b) => `${b.title ? `<div class="sec-h">${esc(b.title)}</div>` : ""}<div class="box">${b.lines.map((i) => factRow(f, doc, i, fresh)).join("")}</div>`).join("");
+    if (S.editing && S.editing.path === f.path && S.editing.line == null) sections += `<div class="box">${editRow(S.editing)}</div>`;
+    const hist = S.showHistory ? (fileHistory(f.path), S.fileHistory[f.path] || []) : [];
+    return `${head}<div class="scroll"><div class="pane-body" style="padding:18px 16px;gap:12px">
+<div class="doc-title"><span class="t">${esc(prettyName(f.path))}</span>${doc.fields.description ? `<span class="s sel-text">${esc(doc.fields.description)}</span>` : ""}</div>
+<div class="doc-meta"><span class="num">${facts} ${facts === 1 ? "fact" : "facts"}</span>${last ? `<span>${avatar(last.w, 16)}Updated ${esc(short(last.at))}</span>` : ""}</div>
+${sections}
+<button class="link" data-act="add-fact" style="align-self:flex-start">${ic("plus", 15, "var(--blue)", 2.2)}Add Fact</button>
+${S.showHistory && hist.length ? `<div id="history"><div class="hist-h">History</div><div class="grp">${histRows(hist.slice(0, 20), "", "goto-change")}</div></div>` : ""}
+</div></div>`;
+  }
+
+  function saveFact() {
+    const e = S.editing;
+    const f = e && fileAt(e.path);
+    if (!f) return;
+    const text = ($("#factedit")?.value || "").replace(/\s*\n\s*/g, " ").trim();
+    if (!text) return;
+    const line = `- ${e.tag ? `[${e.tag}] ` : ""}${text}`;
+    const doc = frontmatter(f.content);
+    if (e.line != null) doc.body[e.line] = line;
+    else {
+      const idx = doc.body.map((l, i) => (l.startsWith("- ") ? i : -1)).filter((i) => i >= 0);
+      if (idx.length) doc.body.splice(idx[idx.length - 1] + 1, 0, line);
+      else { while (doc.body.length && doc.body[doc.body.length - 1] === "") doc.body.pop(); doc.body.push("", line, ""); }
+    }
+    S.editing = null;
+    writeFile(f.path, joinDoc(doc), f.sha);
   }
 
   // ---- Render: Instructions ---------------------------------------------------------------------
@@ -328,24 +704,26 @@
   }
 
   // ---- Render: Plugins --------------------------------------------------------------------------
-  // A plugin's own icon.png, fetched once through the runner; a puzzle piece when it has none.
   const iconSrc = {};
   function appIcon(p, size) {
+    const key = p.name;
     const r = Math.round(size * 0.225);
-    if (!p.icon || iconSrc[p.name] === "") return `<span class="appicon blank" style="width:${size}px;height:${size}px;border-radius:${r}px">${ic("puzzle", Math.round(size * 0.55), "#fff", 2)}</span>`;
-    return `<img class="appicon" alt="" ${iconSrc[p.name] ? `src="${esc(iconSrc[p.name])}"` : ""} data-plugin="${esc(p.name)}" style="width:${size}px;height:${size}px;border-radius:${r}px">`;
+    if (iconSrc[p.name] === "") return `<span class="appicon blank" style="width:${size}px;height:${size}px;border-radius:${r}px">${ic("puzzle", Math.round(size * 0.55), "#fff", 2)}</span>`;
+    const src = iconSrc[p.name] || `plugins/${key}.png`;
+    return `<img class="appicon" alt="" src="${esc(src)}" data-plugin="${esc(p.name)}" style="width:${size}px;height:${size}px;border-radius:${Math.round(size * 0.225)}px">`;
   }
-  async function loadIcon(img) {
+  async function iconFallback(img) {
     const name = img.dataset.plugin;
     if (!name || img.dataset.tried) return;
     img.dataset.tried = "1";
-    if (iconSrc[name] === undefined) iconSrc[name] = null;
-    else return;
+    const p = (S.plugins || []).find((x) => x.name === name);
+    const blank = () => { iconSrc[name] = ""; render(); };
+    if (!p || !p.icon) { blank(); return; }
     try {
       const url = await api("GET", `${pluginPath(name)}/icon`, { as: "dataURL" });
       iconSrc[name] = url;
       document.querySelectorAll(`img[data-plugin="${CSS.escape(name)}"]`).forEach((el) => { el.src = url; });
-    } catch (_) { iconSrc[name] = ""; render(); }
+    } catch (_) { blank(); }
   }
   function caps(p) {
     const out = [];
@@ -471,10 +849,16 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
 
   // ---- Render orchestration ---------------------------------------------------------------------
   function listHtml() {
-    return S.page === "plugins" ? renderPlugins() : renderInstructions();
+    if (S.page === "plugins") return renderPlugins();
+    if (S.tab === "wiki") return renderWiki();
+    if (S.tab === "instructions") return renderInstructions();
+    return renderActivity();
   }
   function detailHtml() {
-    return S.page === "plugins" ? renderPlugin() : renderRule();
+    if (S.page === "plugins") return renderPlugin();
+    if (S.tab === "wiki") return renderFile();
+    if (S.tab === "instructions") return renderRule();
+    return renderChange();
   }
   // Re-rendering keeps focus and caret in the field being typed into.
   function keepFocus(fn) {
@@ -492,34 +876,128 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
   }
   function renderList() {
     const top = listEl.scrollTop;
-    keepFocus(() => { listEl.innerHTML = listHtml(); });
+    put(listEl, listHtml());
     listEl.scrollTop = top;
   }
   function renderDetail() {
     const sc = detailEl.querySelector(".scroll");
     const top = sc ? sc.scrollTop : 0;
     const key = detailKey();
-    keepFocus(() => { detailEl.innerHTML = detailHtml(); });
+    put(detailEl, detailHtml());
     const sc2 = detailEl.querySelector(".scroll");
     if (sc2 && key === lastDetailKey) sc2.scrollTop = top;
     lastDetailKey = key;
   }
   let lastDetailKey = "";
-  const detailKey = () => `${S.page}/${S.rule}/${S.plugin}`;
+  const detailKey = () => `${S.page}/${S.tab}/${S.change && S.change.sha}/${S.file}/${S.rule}/${S.plugin}`;
   function render() {
     document.body.classList.toggle("narrow", S.narrow);
     listEl.style.width = S.narrow ? "" : S.page === "plugins" ? "clamp(340px, 46%, 460px)" : "clamp(340px, 54%, 540px)";
     renderList();
     renderDetail();
-    for (const img of document.querySelectorAll("img[data-plugin]:not([src])")) loadIcon(img);
+    for (const img of document.querySelectorAll("img[data-plugin]")) img.onerror = () => iconFallback(img);
+    const ta = $("#factedit");
+    if (ta) autosize(ta);
   }
+  function autosize(ta) { ta.style.height = "auto"; ta.style.height = `${ta.scrollHeight}px`; }
 
   // ---- Events -----------------------------------------------------------------------------------
+  function selectChange(sha) {
+    const c = (S.changes || []).find((x) => x.sha === sha) || Object.values(S.fileHistory).flat().find((x) => x.sha === sha);
+    if (!c) return;
+    S.change = c;
+    render();
+    pushDetail(prettyName(c.path));
+  }
+  function openFile(path, mdEdit) {
+    S.tab = "wiki";
+    S.file = path;
+    S.mdEdit = !!mdEdit;
+    S.editing = null;
+    S.showHistory = false;
+    S.query = "";
+    const k = path.includes("/") ? path.slice(0, path.indexOf("/")) : "";
+    if (k) S.openFolders.add(k);
+    post({ op: "tab", tab: "wiki" });
+    render();
+    pushDetail(prettyName(path));
+  }
+
   document.addEventListener("click", (e) => {
     const t = e.target.closest("[data-act]");
     if (!t) return;
     const act = t.dataset.act, v = t.dataset.v;
     switch (act) {
+      case "filter": S.filter = v; render(); break;
+      case "change": selectChange(v); break;
+      case "goto-change": S.tab = "activity"; post({ op: "tab", tab: "activity" }); selectChange(v); break;
+      case "revert": {
+        const c = S.change;
+        confirmDlg(`Revert this change to ${prettyName(c.path)}?`, "The file goes back to how it was before this change. The revert is itself a change and can be undone.", "Revert", true, () => revert(c));
+        break;
+      }
+      case "edit-file": openFile(v, true); break;
+      case "open-file": openFile(v, false); break;
+      case "scroll-history": $("#history")?.scrollIntoView({ behavior: "smooth", block: "start" }); break;
+      case "change-more": {
+        const c = S.change;
+        const items = [{ label: "Copy Path", icon: "copy", run: () => post({ op: "copy", text: c.path }) }];
+        if (fileAt(c.path)) items.unshift({ label: "Open in Wiki", icon: "doc", run: () => openFile(c.path, false) });
+        menu(t, items);
+        break;
+      }
+      case "folder": S.openFolders.has(v) ? S.openFolders.delete(v) : S.openFolders.add(v); render(); break;
+      case "file":
+        S.file = v; S.mdEdit = false; S.editing = null; S.showHistory = false;
+        render(); pushDetail(prettyName(v)); break;
+      case "toggle-history": S.showHistory = !S.showHistory; render(); if (S.showHistory) setTimeout(() => $("#history")?.scrollIntoView({ behavior: "smooth" }), 50); break;
+      case "md-edit": S.mdEdit = !S.mdEdit; S.editing = null; render(); if (S.mdEdit) $("#mdtext")?.focus(); break;
+      case "md-cancel": S.mdEdit = false; render(); break;
+      case "md-save": {
+        const f = fileAt(S.file);
+        const text = $("#mdtext").value;
+        if (f && text !== f.content) writeFile(f.path, text, f.sha).then((ok) => { if (ok) { S.mdEdit = false; render(); } });
+        else { S.mdEdit = false; render(); }
+        break;
+      }
+      case "file-more": {
+        const f = fileAt(S.file);
+        menu(t, [
+          { label: "Copy Path", icon: "copy", run: () => post({ op: "copy", text: f.path }) },
+          "-",
+          { label: "Delete File…", icon: "trash", danger: true, run: () => confirmDlg(`Delete ${f.path}?`, "", "Delete File", true, () => { writeFile(f.path, null, f.sha); S.file = null; popDetail(); }) },
+        ]);
+        break;
+      }
+      case "edit-fact": {
+        if (e.target.closest(".sel-text") && window.getSelection().toString()) break;
+        const f = fileAt(S.file);
+        const i = +v;
+        const x = fact(frontmatter(f.content).body[i]);
+        S.editing = { path: f.path, line: i, tag: x.tag, text: x.text };
+        render();
+        const ta = $("#factedit");
+        if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+        e.stopPropagation();
+        break;
+      }
+      case "del-fact": {
+        e.stopPropagation();
+        const f = fileAt(S.file);
+        const i = +v;
+        confirmDlg("Delete this fact?", fact(frontmatter(f.content).body[i]).text, "Delete", true, () => {
+          const doc = frontmatter(f.content);
+          doc.body.splice(i, 1);
+          writeFile(f.path, joinDoc(doc), f.sha);
+        });
+        break;
+      }
+      case "fact-tag": if (S.editing) { S.editing.text = $("#factedit").value; S.editing.tag = S.editing.tag === v ? "" : v; render(); $("#factedit")?.focus(); } break;
+      case "fact-cancel": S.editing = null; render(); break;
+      case "fact-save": saveFact(); break;
+      case "add-fact": S.editing = { path: S.file, line: null, tag: "stated", text: "" }; render(); $("#factedit")?.focus(); break;
+      case "create-file": createFile(); break;
+      case "cancel-new": S.newFile = null; render(); break;
       case "rule": if (!e.target.closest(".sw")) openRule(v); break;
       case "toggle-rule": e.stopPropagation(); toggleRule(v); break;
       case "rule-more": {
@@ -544,23 +1022,45 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
     }
   });
 
+  let searchTimer = 0;
   document.addEventListener("input", (e) => {
     const t = e.target;
-    if (t.id === "q") { S.query = t.value; renderList(); }
+    if (t.id === "q") {
+      S.query = t.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => { searchTimer = 0; renderList(); }, 100);
+    }
+    else if (t.id === "newfile") S.newFile = t.value;
     else if (t.id === "newrule") S.newRule = t.value;
+    else if (t.id === "factedit") { S.editing.text = t.value; autosize(t); }
     else if (t.id === "ruletext") scheduleSave(S.rule, t.value);
   });
   document.addEventListener("keydown", (e) => {
     const t = e.target;
     if (e.key === "Escape") {
-      if (S.newRule != null) { S.newRule = null; render(); }
-      else if (S.searching && t.id === "q") { S.searching = false; S.query = ""; render(); }
+      if (S.editing) { S.editing = null; render(); }
+      else if (S.newFile != null) { S.newFile = null; render(); }
+      else if (S.newRule != null) { S.newRule = null; render(); }
+      else if (S.searching && t.id === "q") { clearTimeout(searchTimer); searchTimer = 0; S.searching = false; S.query = ""; render(); }
       return;
     }
     if (e.key === "Enter" && !e.shiftKey) {
-      if (t.id === "newrule") createRule(t.value);
+      if (t.id === "factedit") { e.preventDefault(); saveFact(); }
+      else if (t.id === "newfile") createFile();
+      else if (t.id === "newrule") createRule(t.value);
     }
+    if ((e.metaKey || e.ctrlKey) && e.key === "s" && t.id === "mdtext") { e.preventDefault(); $('[data-act="md-save"]')?.click(); }
   });
+
+  function createFile() {
+    let path = ($("#newfile")?.value || "").trim().replace(/^\/+|\/+$/g, "");
+    if (!path) return;
+    if (!path.endsWith(".md")) path += ".md";
+    const name = path.split("/").pop().replace(/\.md$/, "");
+    const text = `---\nname: ${name}\ndescription: \nsources: [agentix]\naliases: []\n---\n\n`;
+    S.newFile = null;
+    writeFile(path, text, "new").then((ok) => { if (ok) openFile(path, true); });
+  }
 
   // ---- Native entry points ----------------------------------------------------------------------
   function applyTheme(theme) { document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light"; }
@@ -577,7 +1077,8 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
   window.Page = {
     reply,
     init(o) {
-      S.page = o.page === "plugins" ? "plugins" : "instructions";
+      S.page = o.page || "memory";
+      S.tab = o.tab || "activity";
       S.platform = o.platform || "ios";
       S.launch = o.launch || {};
       document.documentElement.dataset.platform = S.platform;
@@ -590,23 +1091,47 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
           if (l.plugin) { const p = S.plugins && S.plugins.find((x) => x.name === l.plugin); if (p) $(`[data-act="plugin"][data-v="${CSS.escape(p.name)}"]`)?.click(); }
         });
       } else {
-        loadInstructions().then(() => {
-          if (l.open === "first") openRule("AGENTS.md");
+        loadMemory().then(() => {
+          if (l.open === "first") {
+            S.change = S.changes && S.changes[0];
+            const f = (S.files || []).find((x) => x.path.startsWith("people/")) || (S.files || [])[0];
+            if (f) { S.file = f.path; S.openFolders.add(f.path.split("/")[0]); }
+            S.rule = "AGENTS.md";
+            render();
+          }
         });
+        loadInstructions();
       }
     },
     setTheme: applyTheme,
+    setTab(tab) {
+      if (tab === S.tab) return;
+      if (S.pushed) popDetail();
+      S.tab = tab;
+      S.query = "";
+      S.searching = false;
+      S.editing = null;
+      S.mdEdit = false;
+      listEl.scrollTop = 0;
+      render();
+    },
     command(name) {
       switch (name) {
         case "back": popDetail(); render(); break;
         case "search":
+          if (S.page === "memory" && S.tab === "wiki") { $("#q")?.focus(); break; }
           S.searching = !S.searching;
           if (!S.searching) S.query = "";
           render();
           if (S.searching) $("#q")?.focus();
           break;
         case "new":
-          if (S.page === "instructions") { S.newRule = ""; render(); $("#newrule")?.focus(); }
+          if (S.page === "memory" && S.tab === "instructions") { S.newRule = ""; render(); $("#newrule")?.focus(); }
+          else if (S.page === "memory") {
+            if (S.tab !== "wiki") { S.tab = "wiki"; post({ op: "tab", tab: "wiki" }); }
+            S.newFile = "topics/"; render();
+            const el = $("#newfile"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+          }
           break;
         case "checkAll":
           for (const p of S.plugins || []) if (p.enabled && p.checkable) runCheck(p.name);

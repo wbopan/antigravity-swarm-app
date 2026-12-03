@@ -12,7 +12,7 @@ enum Bloub {
     static let shapes = [round] + workerShapes
     /// Faces an agent can wear; friendly ones only.
     static let faces = ["neutre", "attentif", "heureux", "curieux", "fier", "timide", "excite", "surpris", "blase"]
-    /// Everyone wears the plain upright capsules by default; the eyes change
+    /// Everyone wears the plain upright capsules by default (the user, after Grok Bot); the eyes change
     /// shape with what the agent does (`Eye`). Other faces can still be picked by hand.
     static let autoFaces = ["attentif"]
 
@@ -91,7 +91,7 @@ enum Bloub {
     /// Small marks get a bigger face: at 12 to 24 points bloub's own eyes would be two specks.
     static func eyeScale(_ size: CGFloat) -> CGFloat { size <= 24 ? 1.35 : size <= 40 ? 1.2 : 1 }
 
-    // Motion: at rest the eyes look up and to the
+    // Motion (the user, 2026-11-28, after Grok Bot's own design): at rest the eyes look up and to the
     // right and stay still, without blinking. Working, the head turns unhurriedly to look about,
     // overshoots a touch and settles, keeps drifting while it holds, leans the body toward where it looks and gives
     // a small bob, often blinking as it turns. Watching a background task, it looks down at it and
@@ -102,7 +102,8 @@ enum Bloub {
         var moves: Bool { self == .speaking || self == .working || self == .watching }
     }
 
-    // Eye shapes (plain capsule eyes that keep changing shape, like the lenses of a superhero mask). Each eye is its capsule with two lids cut into it: `top` and
+    // Eye shapes (the user, after Grok Bot: plain capsule eyes that keep changing shape, like the lenses
+    // of a Spider-Man or Deadpool mask). Each eye is its capsule with two lids cut into it: `top` and
     // `bot` lower the top lid and raise the bottom one (fractions of its height), `tilt` slants the top
     // lid down toward the nose (focused) or away from it (pleading), `arc` bows the bottom lid up into
     // a happy arch, and `wx`, `hy` stretch the capsule. `Web/bloub.js` has the same table.
@@ -160,8 +161,8 @@ enum Bloub {
 
         func mixed(to b: Pose, _ q: CGFloat) -> Pose {
             let m = { (x: CGFloat, y: CGFloat) in x + (y - x) * q }
-            return Pose(gaze: CGPoint(x: m(gaze.x, b.gaze.x), y: m(gaze.y, b.gaze.y)), lid: b.lid,
-                        lean: CGPoint(x: m(lean.x, b.lean.x), y: m(lean.y, b.lean.y)), bob: b.bob * q,
+            return Pose(gaze: CGPoint(x: m(gaze.x, b.gaze.x), y: m(gaze.y, b.gaze.y)), lid: m(lid, b.lid),
+                        lean: CGPoint(x: m(lean.x, b.lean.x), y: m(lean.y, b.lean.y)), bob: m(bob, b.bob),
                         face: Bloub.mixed(face, b.face, q))
         }
     }
@@ -404,8 +405,10 @@ enum Bloub {
         return path
     }
 
+    /// `hollow` (a subagent, `stroke` wide in ball units): a tint of the color inside, the color as
+    /// outline and eyes, the same as the page's `hollow` look.
     static func draw(_ g: inout GraphicsContext, shape: String, face: String, color: Color, eyeScale k: CGFloat,
-                     pose: Pose = Pose()) {
+                     pose: Pose = Pose(), hollow: Bool = false, stroke: CGFloat = 0) {
         guard let f = frame(shape: shape, face: face) else {
             g.fill(Path(ellipseIn: CGRect(x: -100, y: -100, width: 200, height: 200)), with: .color(color))
             return
@@ -417,20 +420,27 @@ enum Bloub {
                 layer.scaleBy(x: 1 + pose.bob * 0.5, y: 1 - pose.bob)
                 layer.translateBy(x: 0, y: -100)
             }
-            layer.fill(f.outline, with: .color(color))
+            if hollow {
+                layer.fill(f.outline, with: .color(color.opacity(0.22)))
+                layer.stroke(f.outline, with: .color(color), lineWidth: stroke)
+            } else {
+                layer.fill(f.outline, with: .color(color))
+            }
             // solid white eyes, not holes: a hole showed whatever was behind the mark
             let eyes = placeEyes(f, k: k, gaze: pose.gaze, open: 0.06 + 0.94 * pose.lid)
             for (i, eye) in eyes.enumerated() {
                 let other = eyes.count == 2 ? eyes[1 - i] : eye
                 let shape = i < pose.face.count ? pose.face[i] : Eye()
-                layer.fill(eyePath(eye, other: other, shape), with: .color(.white))
+                layer.fill(eyePath(eye, other: other, shape), with: .color(hollow ? color : .white))
             }
         }
     }
 }
-/// One bloub, `size` points square. A still one redraws only while it settles; a moving one runs at 30 fps.
+/// One bloub, `size` points square. A still one redraws only while it settles; a moving one runs at
+/// 15 fps while watching and 24 fps while working/speaking, paused while the scene is inactive.
 /// A change of motion eases over from where the head was instead of snapping.
 struct BloubMark: View {
+    @Environment(\.scenePhase) private var scenePhase
     let shape: String
     let face: String
     let color: Color
@@ -439,6 +449,7 @@ struct BloubMark: View {
     /// Whose mark this is (shape/face/color, as the page keys it): the same agent moves in step
     /// wherever it shows, and different agents don't.
     var key: String? = nil
+    var hollow = false
 
     @State private var from: Bloub.Pose?
     @State private var changedAt: Double = -10
@@ -449,13 +460,19 @@ struct BloubMark: View {
     private var seed: UInt32 { Bloub.seed(key ?? "\(shape)/\(face)") }
 
     var body: some View {
+        let _ = Perf.count("body.BloubMark")
         Group {
             if !motion.moves {
-                TimelineView(StillSchedule(settling: changedAt...(changedAt + (cheering ? Bloub.cheer + 0.4 : Self.settle)))) { ctx in
-                    canvas(at: ctx.date.timeIntervalSinceReferenceDate)
+                if scenePhase != .active {
+                    canvas(at: Date.timeIntervalSinceReferenceDate)
+                } else {
+                    TimelineView(StillSchedule(settling: changedAt...(changedAt + (cheering ? Bloub.cheer + 0.4 : Self.settle)))) { ctx in
+                        canvas(at: ctx.date.timeIntervalSinceReferenceDate)
+                    }
                 }
             } else {
-                TimelineView(.animation(minimumInterval: 1 / 30)) { ctx in
+                let interval = motion == .watching ? 1.0 / 15.0 : 1.0 / 24.0
+                TimelineView(.animation(minimumInterval: interval, paused: scenePhase != .active)) { ctx in
                     canvas(at: ctx.date.timeIntervalSinceReferenceDate)
                 }
             }
@@ -463,20 +480,24 @@ struct BloubMark: View {
         .frame(width: size, height: size)
         .onChange(of: motion) { old, new in
             let now = Date.timeIntervalSinceReferenceDate
-            from = old == .speaking ? Bloub.Pose() : pose(old, at: now)
+            from = old == .speaking ? Bloub.Pose() : displayedPose(for: old, at: now)
             changedAt = now
             cheering = (old == .working || old == .speaking) && (new == .still || new == .asking)
         }
     }
 
-    private func pose(_ m: Bloub.Motion, at t: Double) -> Bloub.Pose {
-        var p = Bloub.pose(m, seed: seed, at: t) { Bloub.safeGaze(shape: shape, face: face, size: size, $0) }
-        if cheering, m == motion { p.face = Bloub.cheerFace(after: t - changedAt, then: p.face) }
+    private func displayedPose(for m: Bloub.Motion, at t: Double) -> Bloub.Pose {
+        var p = Bloub.pose(m, seed: seed, at: t) { SafeGazes.look(shape: shape, face: face, size: size, $0) }
+        if cheering { p.face = Bloub.cheerFace(after: t - changedAt, then: p.face) }
+        let q = (t - changedAt) / Self.settle
+        if let from, q < 1 { p = from.mixed(to: p, CGFloat(1 - pow(1 - max(0, q), 3))) }
         return p
     }
 
     private func canvas(at t: Double) -> some View {
         Canvas { g, box in
+            let started = Perf.on ? ProcessInfo.processInfo.systemUptime : 0
+            defer { if Perf.on { Perf.add("Bloub.draw", (ProcessInfo.processInfo.systemUptime - started) * 1000) } }
             let s = box.width / (Bloub.half * 2)
             g.translateBy(x: box.width / 2, y: box.height / 2)
             g.scaleBy(x: s, y: s)
@@ -484,11 +505,76 @@ struct BloubMark: View {
                 Bloub.drawSpeaking(&g, color: color, at: t)
                 return
             }
-            var p = pose(motion, at: t)
-            let q = (t - changedAt) / Self.settle
-            if let from, q < 1 { p = from.mixed(to: p, CGFloat(1 - pow(1 - max(0, q), 3))) }
-            Bloub.draw(&g, shape: shape, face: face, color: color, eyeScale: Bloub.eyeScale(size), pose: p)
+            let p = displayedPose(for: motion, at: t)
+            Bloub.draw(&g, shape: shape, face: face, color: color, eyeScale: Bloub.eyeScale(size), pose: p,
+                       hollow: hollow, stroke: 1.5 / s)
         }
+    }
+}
+
+extension AppModel {
+    /// `text` with every agent's @id as its mark and name, one run that never breaks between them.
+    /// `size`: the text's font size as given to `Font.ui(size:)` (the mark takes the same scale).
+    func agentText(_ text: String, size: CGFloat, all: Bool = false) -> Text {
+        var out = Text(verbatim: "")
+        let side = ui(size)
+        for run in agentRuns(text, all: all) {
+            if let a = run.agent {
+                let mark = Text(Image(uiImage: AgentMarkImage.image(a.look, size: side))).baselineOffset(-side * 0.16)
+                let name = Text(verbatim: AgentRef.unbroken(a.name))
+                out = Text("\(out)\(mark)\u{2060}\u{00A0}\u{2060}\(name)")
+            } else {
+                out = Text("\(out)\(Text(verbatim: run.text))")
+            }
+        }
+        return out
+    }
+}
+
+/// An agent's mark at rest as an image, for a mark inside a line of native `Text` (an @id in a
+/// preview or a tool row, `AppModel.agentText`). Cached per look, size and screen scale.
+@MainActor
+enum AgentMarkImage {
+    private static var cache: [String: UIImage] = [:]
+
+    static func image(_ look: Look, size: CGFloat) -> UIImage {
+        let scale = UITraitCollection.current.displayScale > 0 ? UITraitCollection.current.displayScale : 2
+        let key = "\(look.shape)/\(look.face)/\(look.hex)/\(look.hollow)/\(size)/\(scale)"
+        if let hit = cache[key] { return hit }
+        let view = Canvas { g, box in
+            let s = box.width / (Bloub.half * 2)
+            g.translateBy(x: box.width / 2, y: box.height / 2)
+            g.scaleBy(x: s, y: s)
+            Bloub.draw(&g, shape: look.shape, face: look.face, color: look.color, eyeScale: Bloub.eyeScale(size),
+                       hollow: look.hollow, stroke: 1.5 / s)
+        }
+        .frame(width: size, height: size)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = scale
+        let image = renderer.uiImage ?? UIImage()
+        cache[key] = image
+        return image
+    }
+}
+
+/// `Bloub.safeGaze` remembered. A mark asks for the same two gazes on every frame until its next
+/// glance, and each answer is a search of up to eleven fits against the outline: worked out per frame
+/// that was nearly all the time a moving mark took on the main thread.
+@MainActor
+private enum SafeGazes {
+    private struct Key: Hashable {
+        let shape: String, face: String
+        let size: CGFloat, x: CGFloat, y: CGFloat
+    }
+    private static var known: [Key: CGPoint] = [:]
+
+    static func look(shape: String, face: String, size: CGFloat, _ gaze: CGPoint) -> CGPoint {
+        let key = Key(shape: shape, face: face, size: size, x: gaze.x, y: gaze.y)
+        if let safe = known[key] { return safe }
+        if known.count > 2000 { known.removeAll(keepingCapacity: true) }
+        let safe = Bloub.safeGaze(shape: shape, face: face, size: size, gaze)
+        known[key] = safe
+        return safe
     }
 }
 

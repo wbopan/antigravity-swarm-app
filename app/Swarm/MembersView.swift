@@ -31,6 +31,7 @@ struct MembersView: View {
     }
 
     var body: some View {
+        let _ = Perf.count("body.MembersView")
         GeometryReader { geo in
             let width = geo.size.width
             let layers = self.layers
@@ -160,7 +161,7 @@ struct MembersView: View {
                     PaneOverviewAddMenu(scopeID: scopeID, titlebarInteractive: false)
                 }
 
-                PaneSidebarToggle()
+                PaneSidebarToggle(darkSurface: false)
             }
 
             center()

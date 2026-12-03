@@ -66,6 +66,7 @@ final class SwarmAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         NotificationManager.shared.configureAtLaunch()
+        application.applicationSupportsShakeToEdit = false
         return true
     }
 }

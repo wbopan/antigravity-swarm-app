@@ -58,6 +58,7 @@ enum MacWheelScrollRouter {
               let eventObj = nsEvent as? NSObject else { return }
 
         let currentPane = scrollablePane(for: translatorObj, nsEvent: eventObj)
+        tellPageOfFingers(eventObj, pane: currentPane)
         let key = ObjectIdentifier(translatorObj)
         let previousPane = lastPaneByTranslator[key]?.view
 
@@ -74,6 +75,28 @@ enum MacWheelScrollRouter {
         } else {
             lastPaneByTranslator.removeValue(forKey: key)
         }
+    }
+
+    /// Where the fingers on the trackpad are, from the event's own phases: `down` (touching),
+    /// `lift` (they left; momentum may follow), `rest` (the momentum is over). The page cannot see
+    /// phases in its wheel events and needs them for swipe to quote: the block follows the fingers
+    /// while they touch and springs back when they leave, and the momentum moves nothing. Sent to
+    /// the web view under the pointer, only when the state changes; it reaches the page before the
+    /// wheel event of the same NSEvent.
+    private static var fingers = "rest"
+
+    private static func tellPageOfFingers(_ event: NSObject, pane: UIView?) {
+        // NSEventPhase: began 1, stationary 2, changed 4, ended 8, cancelled 16, mayBegin 32.
+        let phase = (event.value(forKey: "phase") as? NSNumber)?.intValue ?? 0
+        let momentum = (event.value(forKey: "momentumPhase") as? NSNumber)?.intValue ?? 0
+        let state: String
+        if phase & (1 | 2 | 4) != 0 { state = "down" }
+        else if phase & (8 | 16) != 0 || momentum & (1 | 2 | 4) != 0 { state = "lift" }
+        else if momentum & (8 | 16) != 0 { state = "rest" }
+        else { return }  // a mouse wheel's notch, or a finger resting without moving
+        guard state != fingers else { return }
+        fingers = state
+        (pane as? WKWebView)?.evaluateJavaScript("window.SwarmChat?.trackpad?.('\(state)')", completionHandler: nil)
     }
 
     private static func scrollablePane(for translator: NSObject, nsEvent: NSObject) -> UIView? {

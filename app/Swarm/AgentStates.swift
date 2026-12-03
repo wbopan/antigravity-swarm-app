@@ -15,7 +15,7 @@ extension AgentState {
     }
 
     /// Speaking, working, or watching: a background task, or parked until a wait or an alarm wakes it
-    /// (the same eyes scanning below); nil when it is doing none of these.
+    /// (the user: the same eyes scanning below); nil when it is doing none of these.
     static func live(pose: String?, working: Bool) -> AgentState? {
         switch pose {
         case "speaking" where working: return .speaking
@@ -52,8 +52,8 @@ extension AgentState {
     var isBusy: Bool { self == .working || self == .speaking }
 }
 
-/// The one place an agent's state is decided (so the same agent never shows working in the agent
-/// list and idle on its chip in the chat, as it did when each place read a different copy).
+/// The one place an agent's state is decided (the user, 2026-11-30: the same agent showed working in
+/// the agent list and idle on its chip in the chat, because each place read a different copy).
 ///
 /// A conversation's own runner reports its state in every `state` event, in the session list and in
 /// its detail; that report is the truth and is kept here for every conversation, opened or not, in
@@ -99,7 +99,10 @@ struct AgentStates: Equatable {
     /// The state of conversation `id`. `member` is its row in a swarm, if it is in one; `pinAsking` the
     /// chat list's pin of a worker that asked, which is all the app knows before either arrives.
     func state(_ id: String, member: (state: String, pose: String?)? = nil, pinAsking: Bool = false) -> AgentState? {
-        if let member, member.state == "stopped" || member.state == "killed" { return .stopped }
+        // Archive only files an agent away, and a post or a message wakes it again: a conversation that
+        // says it is in a turn is not stopped, whatever an older member row still says.
+        if let member, member.state == "stopped" || member.state == "killed",
+           !(reports[id].map { $0.working || $0.asking } ?? false) { return .stopped }
         if let r = reports[id] {
             if r.asking { return .asking }
             return AgentState.live(pose: r.pose, working: r.working) ?? .idle

@@ -15,14 +15,16 @@ struct BoardPane: View {
     var minTopClearance: CGFloat = 0
     var scrollTopTrigger: Int = 0
 
-    @State private var host = BoardWebHost()
+    @State private var hostOwnerID = UUID()
     @State private var previewImages: PreviewRequest?
+
+    private var host: BoardWebHost { nav.boardHost }
 
     private var themeName: String { colorScheme == .dark ? "dark" : "light" }
 
     private var coordinator: [String: Any] {
         let summary = model.summary(swarm.id)
-        let look = summary.map(Looks.session) ?? Look(hex: IconPalette.auto[0])
+        let look = model.look(of: swarm.id)
         return [
             "name": "coordinator",
             "conversation": swarm.id,
@@ -42,6 +44,7 @@ struct BoardPane: View {
     }
 
     var body: some View {
+        let _ = Perf.count("body.BoardPane")
         ChatWebView(host: host.inner)
             .background(Color.paper)
             .overlay {
@@ -55,11 +58,18 @@ struct BoardPane: View {
                     .sheetSize()
             }
             .onAppear {
+                host.inner.claimOwner(hostOwnerID)
+                // Names and marks of agents outside this swarm, for the chips (`/v1/agent-labels`).
+                host.inner.mentionProvider = Mentions.provider(model)
                 bind()
                 applyInsets()
                 host.inner.setTheme(themeName)
                 push()
                 consumeNav()
+                nav.syncPaneHostVisibility()
+            }
+            .onDisappear {
+                nav.loadedBoardHost?.inner.releaseOwner(hostOwnerID, hide: true)
             }
             .onChange(of: signature) { _, _ in push() }
             .onChange(of: colorScheme) { _, _ in host.inner.setTheme(themeName) }
@@ -75,7 +85,7 @@ struct BoardPane: View {
     }
 
     private func push() {
-        host.inner.setBoard(swarm: swarm, coordinator: coordinator, states: model.agentState, theme: themeName)
+        host.inner.setBoard(swarm: swarm, looks: model.looks(of: swarm), coordinator: coordinator, states: model.agentState, theme: themeName)
     }
 
     private func consumeNav() {

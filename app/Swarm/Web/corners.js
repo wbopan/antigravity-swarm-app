@@ -73,5 +73,5 @@
   }
   define();
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", define);
-  new MutationObserver(define).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-platform", "class"] });
+  new MutationObserver(define).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-platform"] });
 })();

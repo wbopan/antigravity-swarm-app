@@ -5,13 +5,32 @@ import UIKit
 /// A turn opened from its live area or its time and steps button.
 struct ReasoningTurn: Identifiable, Hashable { let id: String }
 
-/// A step's icon: a Material Symbol (MCP tools show "extension").
+/// A step's icon: an MCP plugin's own app icon ("plugin:wechat", bundled in Web/plugins) or a
+/// Material Symbol.
 struct ToolIcon: View {
     let name: String
     var size: CGFloat = 20
 
     var body: some View {
-        Sym(name, size: size)
+        if name.hasPrefix("plugin:"), let image = Self.plugin(String(name.dropFirst(7))) {
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: size, height: size)
+                .clipShape(.rect(cornerRadius: Corner.icon(size)))
+                .accessibilityHidden(true)
+        } else {
+            Sym(name.hasPrefix("plugin:") ? "extension" : name, size: size)
+        }
+    }
+
+    private static var cache: [String: UIImage] = [:]
+    static func plugin(_ key: String) -> UIImage? {
+        if let hit = cache[key] { return hit }
+        guard let url = Bundle.main.url(forResource: key, withExtension: "png", subdirectory: "Web/plugins"),
+              let image = UIImage(contentsOfFile: url.path) else { return nil }
+        cache[key] = image
+        return image
     }
 }
 
@@ -30,7 +49,7 @@ struct ReasoningView: View {
         guard let all = detail?.items, let start = all.firstIndex(where: { $0.id == fromID }) else { return [] }
         var out: [Item] = []
         for item in all[start...] {
-            if !out.isEmpty, item.kind == "user" || item.kind == "inbox" { break }
+            if !out.isEmpty, item.kind == "user" || item.kind == "inbox" || item.kind == "wake" { break }
             out.append(item)
         }
         return out
@@ -40,7 +59,7 @@ struct ReasoningView: View {
         guard let detail, detail.state.working, let last = items.last else { return false }
         // Only the newest turn can still be running.
         guard let after = detail.items.firstIndex(where: { $0.id == last.id }) else { return false }
-        return !detail.items[(after + 1)...].contains { $0.kind == "user" || $0.kind == "inbox" }
+        return !detail.items[(after + 1)...].contains { $0.kind == "user" || $0.kind == "inbox" || $0.kind == "wake" }
     }
 
     private var subtitle: String {
@@ -171,6 +190,9 @@ struct ReasoningView: View {
         }
     }
 
+    /// Tools whose @words are agents even when the app no longer knows them (as `AGENT_TOOLS` in app.js).
+    private static let boardTools: Set<String> = ["read_conversation", "post_message", "send_message", "swarm"]
+
     private func toolRow(_ item: Item) -> some View {
         let t = item.tool
         let running = t?.running == true && !StepText.waits(item)
@@ -182,7 +204,8 @@ struct ReasoningView: View {
                 .foregroundStyle(Color.ink2)
                 .frame(width: 20, height: 20)
                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
-            (Text(line).fontWeight(.medium) + Text(detail.isEmpty ? "" : "  " + detail).foregroundColor(Color.ink2))
+            // The agents a board tool names show as their marks and names (`AppModel.agentText`).
+            Text("\(model.agentText(line, size: 15, all: Self.boardTools.contains(t?.name ?? "")).fontWeight(.medium))\(model.agentText(detail.isEmpty ? "" : "  " + detail, size: 15, all: Self.boardTools.contains(t?.name ?? "")).foregroundColor(Color.ink2))")
                 .font(.ui(size: 15))
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)

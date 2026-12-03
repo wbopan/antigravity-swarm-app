@@ -172,7 +172,7 @@ struct MediaPreviewSheet: View {
 }
 
 /// `UIScrollView`-backed zoomable image with pinch-to-zoom and double-tap zoom.
-private struct ZoomableImageView: UIViewRepresentable {
+struct ZoomableImageView: UIViewRepresentable {
     let image: UIImage
 
     func makeUIView(context: Context) -> UIScrollView {

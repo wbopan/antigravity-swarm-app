@@ -7,7 +7,7 @@
   /* Corner radii. A shape inside another, inset by d, takes the outer radius minus d
      (22 card, 12 inset, 10 tile), so nested corners stay concentric. */
   --r-card: 22px;    /* cards that span a column: live area, Board, checklists, question cards */
-  --r-bubble: 20px;  /* your blue bubbles and the queued messages */
+  --r-bubble: 20px;  /* the user's blue bubbles and the queued messages */
   --r-media: 16px;   /* a photo grid in a bubble */
   --r-menu: 14px;    /* floating menus; their rows (5px in) take --r-menu-item */
   --r-block: 12px;   /* blocks in a reply: code, tables, images, embeds, artifact cards, attachments */
@@ -24,10 +24,32 @@
   --t-slow: .3s;     /* height and layout changes, pages sliding */
   --ease-out-soft: cubic-bezier(.2, .8, .2, 1);
 
+  /* Page transition (DESIGN.md): the old content of a large area fades out from the tap, the new
+     content fades in once it is laid out and painted. Opacity only. */
+  --t-leave: .15s;   /* out, ease-in */
+  --t-arrive: .2s;   /* in, ease-out */
+  --t-wait: 1s;      /* a placeholder (spinner) shows only after this long */
+
   /* Side margin of the conversation and the Overview: in line with the toolbar's round buttons. */
   --pad-x: 16px;
+  /* Widest the text of a conversation runs (messages, queued messages, composer share it), the
+     column centred: about 37 CJK characters or 75 Latin ones a line, the Claude app's measure on
+     the iPad (639 pt at 17 pt). Only wide iPad and Mac windows reach it. */
+  --read-w: 640px;
+  /* Strip along each side where a horizontal swipe belongs to the drawers (Space.edgeSwipe). */
+  --edge-swipe: 56px;
 }
 
 html[data-platform="mac"] {
   --pad-x: 32px;
+  /* Wider than the iPad's: the iPad measure at the Mac's 0.8 type (512) read as cramped in a Mac
+     window (the user, 2026-12-02), so the Mac keeps the column it had before --read-w, 820 with its
+     32 px margins: about 54 CJK characters a line at 14 px. */
+  --read-w: 756px;
 }
+
+/* Content that has just become ready: fades in where it stands. */
+@keyframes arrive { from { opacity: 0; } }
+.arrive { animation: arrive var(--t-arrive) ease-out both; }
+/* A placeholder for content still loading: nothing for --t-wait, then it fades in. */
+.waits { animation: arrive var(--t-arrive) ease-out var(--t-wait) both; }

@@ -22,23 +22,6 @@
     return `<span class="sym" style="--sym-size:${size}px" aria-hidden="true">${esc(name && known ? name : "build")}</span>`;
   };
 
-  // IconPalette.auto and IconPalette.start in Icons.swift, for a member the app sent without a color.
-  const METRO_LINES = [
-    "#E63329", "#ED7D0F", "#FAB800", "#2BA159", "#00A89E",
-    "#0099D4", "#5E6AD2", "#8F5EA3", "#ED70A6", "#A2845E",
-    "#84B819", "#2F4B9C", "#B8309A",
-  ];
-
-  function metroColor(name) {
-    let h = 7 >>> 0;
-    for (const ch of String(name || "")) {
-      h = (Math.imul(h, 31) + ch.codePointAt(0)) >>> 0;
-    }
-    return METRO_LINES[h % METRO_LINES.length];
-  }
-
-  window.SwarmTheme = { metro: metroColor };
-
   function postToSwift(message) {
     if (nativeHandler) {
       nativeHandler.postMessage(message);
@@ -112,6 +95,24 @@
       return first.replace(/\*\*/g, "");
     }
     return (item.tool && item.tool.summary) || item.detail || "";
+  }
+
+  // A step's icon: an MCP plugin's own icon ("plugin:wechat", bundled in plugins/) or a Material Symbol.
+  function toolIconHtml(name, size) {
+    const m = /^plugin:([a-z0-9-]+)$/.exec(name || "");
+    if (m) return `<img class="plugin-icon" src="plugins/${m[1]}.png" width="${size}" height="${size}" alt="" aria-hidden="true">`;
+    return sym(name, size);
+  }
+
+  // A call that runs a subagent (agy's invoke_subagent, Claude Code's Agent): its row carries this
+  // agent's hollow clone, the subagent's mark everywhere (2026-11-30).
+  const SUBAGENT_TOOLS = ["invoke_subagent", "Agent", "Task"];
+  function subagentCall(item) {
+    return item.kind === "tool" && item.tool && SUBAGENT_TOOLS.includes(String(item.tool.name || "").split("/").pop());
+  }
+  function cloneHtml(size) {
+    const look = appState.look;
+    return look && look.shape ? window.Bloub.svg({ shape: look.shape, face: look.face, color: look.color, hollow: true }, size) : "";
   }
 
   function stepIcon(item) {
@@ -219,21 +220,35 @@
     );
   }
 
-  // Messages puts a time stamp over the first message after a pause; so does the transcript, over
-  // any message (yours or the agent's) that came 5 minutes or more after the one before it.
+  // Centered headers mark day boundaries only ("Yesterday", "Today", "Monday", "Nov 28"); clock
+  // times stay beside the content (left arc for the agent, right-aligned above the user's bubble).
   const TIME_SEP_GAP = 5 * 60;
-  function timeSepLabel(ts, since, gap = TIME_SEP_GAP) {
-    if (typeof ts !== "number" || !ts || typeof since !== "number" || !since || ts - since < gap) return "";
+  function dayStamp(ts) {
+    const d = new Date(ts * 1000);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  }
+  function dayHeading(ts) {
+    if (typeof ts !== "number" || !ts) return "";
     const d = new Date(ts * 1000);
     const now = new Date();
-    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-    const days = Math.round((day(now) - day(d)) / 86400000);
-    let prefix;
-    if (days === 0) prefix = "Today";
-    else if (days === 1) prefix = "Yesterday";
-    else if (days > 1 && days < 7) prefix = d.toLocaleDateString("en-US", { weekday: "long" });
-    else prefix = d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
-    return `${prefix} ${formatClock(ts)}`;
+    const days = Math.round((dayStamp(now.getTime() / 1000) - dayStamp(ts)) / 86400000);
+    if (days === 0) return "Today";
+    if (days === 1) return "Yesterday";
+    if (days > 1 && days < 7) return d.toLocaleDateString("en-US", { weekday: "long" });
+    return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
+  }
+  function daySepLabel(ts, since) {
+    if (typeof ts !== "number" || !ts) return "";
+    const cur = dayStamp(ts);
+    if (typeof since === "number" && since) {
+      return cur !== dayStamp(since) ? dayHeading(ts) : "";
+    }
+    return cur !== dayStamp(Date.now() / 1000) ? dayHeading(ts) : "";
+  }
+  function needsTimeGap(ts, since, day) {
+    if (typeof ts !== "number" || !ts) return false;
+    if (day) return true;
+    return typeof since === "number" && since > 0 && ts - since >= TIME_SEP_GAP;
   }
 
   function formatClock(ts) {
@@ -258,7 +273,15 @@
       }
     }
     if (typeof item.ord !== "number") item.ord = 0;
+    if (item.kind === "user" && typeof item.text === "string") item.text = stripVoiceRecording(item.text);
     return item;
+  }
+
+  // The composer's "Send Audio as Attachment" note to the agent rides at the end of the message;
+  // the transcript never shows it.
+  function stripVoiceRecording(text) {
+    return text.indexOf("<voice-recording>") < 0 ? text
+      : text.replace(/\s*<voice-recording>[\s\S]*?<\/voice-recording>\s*/g, "\n\n").trim();
   }
 
   function buildBlocks(items, working, phases) {
@@ -341,8 +364,27 @@
           if (hiddenRevive(item.text)) break;
           flushBoard();
           flushRun();
-          // Another agent's message still opens the turn it wakes, but shows only when asked for.
-          flat.push({ type: hiddenAgentInbox() ? "inbox-hidden" : "inbox", id: item.id, item, items: [item] });
+          // A new agent's brief is where its conversation starts: a blue bubble like the user's messages,
+          // with whoever started it named above (the user, 2026-12-02), and no source line.
+          if (item.brief) {
+            flat.push({ type: "user", id: item.id, item, items: [item] });
+            break;
+          }
+          // Another agent's message opens the turn it wakes. It shows only when asked for; otherwise the
+          // turn's source line names who sent it (one line for the posts of one wake).
+          if (!hiddenAgentInbox()) {
+            flat.push({ type: "inbox", id: item.id, item, items: [item] });
+          } else if (flat.length && flat[flat.length - 1].type === "source" && flat[flat.length - 1].item.kind === "inbox") {
+            flat[flat.length - 1].items.push(item);
+          } else {
+            flat.push({ type: "source", id: item.id, item, items: [item] });
+          }
+          break;
+        case "wake":
+          // The agent's own timer or background job started the turn.
+          flushBoard();
+          flushRun();
+          flat.push({ type: "source", id: item.id, item, items: [item] });
           break;
         case "agent":
           // A reply that has not written anything yet is not there: the work area stays until its
@@ -413,7 +455,7 @@
     function closeTurn(live, phases, last, stop) {
       const cur = mergeChecklists(dedupeTurnArtifacts(turn), live);
       turn = [];
-      // A turn you stopped keeps its card, with Stopping and then Stopped as its newest line, until
+      // A turn the user stopped keeps its card, with Stopping and then Stopped as its newest line, until
       // the next message; what it said before the stop stays above it.
       if (stop) {
         const first = cur.find((b) => b.items && b.items.length);
@@ -486,7 +528,7 @@
       // A turn that said nothing (interrupted, or steered by the next message) leaves no trace.
       if (!content.length) return;
       out.push(meta());
-      // Still working after what it wrote (working, but with no reasoning steps to show): the
+      // Still working after what it wrote (the user, 2026-11-30: "working but no reasoning steps"): the
       // card rests while the text may be the turn's end, then says it is working (liveArea.update).
       if (live) {
         const said = cur[cur.length - 1];
@@ -501,9 +543,9 @@
         closeTurn(false);
         opener = `${block.id}:`;
         openerTs = 0;
-      } else if (block.type === "user" || block.type === "inbox" || block.type === "inbox-hidden") {
+      } else if (block.type === "user" || block.type === "inbox" || block.type === "source") {
         closeTurn(false);
-        if (block.type !== "inbox-hidden") out.push(block);
+        out.push(block);
         opener = block.id;
         openerItem = block.item || null;
         openerTs = (block.item && block.item.ts) || 0;
@@ -543,7 +585,13 @@
     models: [],
     target: null,
     members: [],
+    // Every board agent's name by its id (from the app, `Mentions.labels`), for "@id" in sent messages.
+    agentLabels: {},
+    // Every board agent's mark ({shape, face, color, name, label, conversation}) by its id and by its
+    // conversation, from the app (`Mentions.labels`, i.e. AppModel.look(of:)). The page never makes a mark.
+    agentLooks: {},
     artifacts: [],
+    progress: null,
     look: null, // the conversation's own avatar ({shape, face, color, state, pose})
     artifactKey: "",
     artifact: null,
@@ -866,10 +914,24 @@
     });
   }
 
+  // A slide picked with the buttons or dots is the current one while the track glides to it: the
+  // scroll position passes the slides in between (the dot went back to the first slide for the first
+  // half of the glide). A drag or wheel on the track hands the index back to the scroll position.
+  function goToSlide(carousel, track, idx, count) {
+    applyCarouselNavState(carousel, idx, count);
+    carousel.carouselTarget = idx;
+    track.scrollTo({ left: idx * track.clientWidth, behavior: reduceMotion.matches ? "auto" : "smooth" });
+  }
+
   function syncCarouselNav(carousel) {
     const track = carousel.querySelector(".md-carousel-track");
     if (!track) return;
     const width = track.clientWidth || 1;
+    if (carousel.carouselTarget != null) {
+      const goal = Math.min(carousel.carouselTarget * width, track.scrollWidth - track.clientWidth);
+      if (Math.abs(track.scrollLeft - goal) >= 1) return;
+      carousel.carouselTarget = null;
+    }
     const count = track.querySelectorAll(".md-carousel-slide").length;
     const idx = Math.max(0, Math.min(count - 1, Math.round(track.scrollLeft / width)));
     applyCarouselNavState(carousel, idx, count);
@@ -889,6 +951,9 @@
           syncCarouselNav(carousel);
         });
       }, { passive: true });
+      const handBack = () => { carousel.carouselTarget = null; };
+      track.addEventListener("pointerdown", handBack, { passive: true });
+      track.addEventListener("wheel", handBack, { passive: true });
       syncCarouselNav(carousel);
     }
   }
@@ -1022,7 +1087,7 @@
   }
 
   // ---- Scroll position ------------------------------------------------------
-  // Only three things move the transcript (measured in the iPhone simulator's WKWebView):
+  // Only three things move the transcript (measured in the iPhone simulator's WKWebView, build 44):
   // 1. Content that changes above what is on screen never moves what is on screen. WebKit has no CSS
   //    scroll anchoring (`overflow-anchor`), so the page does it: the first block on screen keeps its
   //    place, corrected in the same frame before paint. Without it a turn folding its steps above
@@ -1103,6 +1168,7 @@
       maxViewportHeight = vh;
     } else if (hasNativeKb && !nativeKeyboard.open) {
       maxViewportHeight = innerH;
+      document.documentElement.style.setProperty("--rest-height", `${Math.round(innerH)}px`);
     } else if (vh > maxViewportHeight) {
       maxViewportHeight = vh;
     }
@@ -1184,7 +1250,7 @@
 
   // The spacer under the transcript.
   let floorEl = null;
-  // The conversation never gets shorter: room that content gives up (the work area resting,
+  // The conversation never gets shorter (the user): room that content gives up (the work area resting,
   // composer lines) stays as the spacer until new content fills it, so nothing above slides down.
   let floorTotal = 0;      // the page height the spacer keeps
   function floorHeight() { return floorEl && floorEl.parentNode === root ? floorEl.offsetHeight : 0; }
@@ -1222,6 +1288,9 @@
     pinBlock();
   }
 
+  // The page transition (DESIGN.md "Page transitions"): natively the previous chat fades out from
+  // the tap (a still picture of it, `ChatWebHost.swap`); here the new transcript fades in once it
+  // is ready (`#root` in app.css).
   // Opening a chat: its transcript stays hidden until it sits at its end. The native scroll view
   // learns of the new page's height a frame or more late, so the first write to the bottom of a
   // longer chat was cut short at the old chat's end, and the follower then glided the rest of the
@@ -1232,16 +1301,15 @@
   let snapUntil = 0;
   // A chat whose cached transcript is being refetched (`refreshing`, after the app was away) waits
   // for the fetched one, up to 500 ms, so the switch shows one transcript instead of the cached one
-  // replaced a moment later. Native hides the web view at the switch and shows it on `arrived`.
+  // replaced a moment later.
   function arrive() {
     if (reduceMotion.matches) {
       requestAnimationFrame(() => postToSwift({ action: "arrived" }));
       return;
     }
     snapUntil = performance.now() + 800;
-    // A chat opened before its transcript is loaded waits for it too (up to 1 s; native shows the
-    // view after 1.2 s regardless), so it shows with its messages instead of showing empty and
-    // having them pop in a moment later.
+    // A chat opened before its transcript is loaded waits for it too, up to 1 s (--t-wait): only
+    // then does its spinner show, and the messages fade in when they come (`fromPlaceholder`).
     arriveUntil = performance.now() + (appState.refreshing ? 500 : appState.itemsMap.size ? 300 : 1000);
     arriveOk = 0;
     root.classList.add("arriving");
@@ -1250,11 +1318,13 @@
   function arrived() {
     if (!arriveUntil) return;
     arriveUntil = 0;
+    reportDock();
     root.classList.remove("arriving");
-    // Native takes its picture of the previous chat away on this message: only once the new
-    // transcript has been painted, or a frame of the hidden page would show between the two.
-    requestAnimationFrame(() => requestAnimationFrame(() => postToSwift({ action: "arrived" })));
+    // A web view that was not on screen is hidden natively until this message, and fades in with it.
+    postToSwift({ action: "arrived" });
   }
+  // The transcript's place shows a spinner: the messages that replace it fade in like a new chat.
+  let fromPlaceholder = false;
 
   // One frame loop does all of it, running while anything moves.
   let loopRaf = 0;
@@ -1272,6 +1342,15 @@
       loopContent = contentHeight();
       loopRaf = requestAnimationFrame(scrollFrame);
     }
+  }
+  // Text that grew inside an animation frame is followed in that same frame: the follower's own
+  // frame may already have run, and the end of the conversation showed pushed down for a frame.
+  // `before`: the content's height before it grew.
+  function followNow(before) {
+    if (reduceMotion.matches) { scrollToBottom(false); return; }
+    if (loopRaf) cancelAnimationFrame(loopRaf);
+    else { loopLast = performance.now(); loopContent = before; }
+    scrollFrame(performance.now());
   }
   function scrollFrame(now) {
     loopRaf = 0;
@@ -1329,7 +1408,7 @@
   // On the Mac a wheel or trackpad moves the native scroll view first; the page hears of it frames
   // later, and the bottom follower, writing every frame while new text streams in, used to put the
   // old position back before the page saw the move: scrolling up while an answer streamed barely
-  // moved and shook (measured on Mac Catalyst). So a wheel or key that goes up lets go of
+  // moved and shook (measured, build 50 on Mac Catalyst). So a wheel or key that goes up lets go of
   // the bottom at once, and nothing writes the scroll position until the reader's scrolling (with
   // its momentum, which comes without wheel events) has been quiet for 160 ms.
   let lastWheel = -1e9;
@@ -1384,6 +1463,34 @@
   // Border box: the bottom padding follows the composer's height, and a padding change alone must count too.
   contentObserver.observe(root, { box: "border-box" });
 
+  // The composer's height, when it sits at the foot of the page, for the app: the picture it lays
+  // over a chat that is being replaced leaves the composer out (`ChatWebHost.swap`).
+  let dockReported = -1;
+  function reportDock() {
+    let height = 0;
+    if (dock && !dock.hidden) {
+      const r = dock.getBoundingClientRect();
+      if (r.height && Math.abs(r.bottom - window.innerHeight) < 2) height = Math.round(r.height);
+    }
+    if (height === dockReported) return;
+    dockReported = height;
+    postToSwift({ action: "dock", height });
+  }
+  if (dock) new ResizeObserver(reportDock).observe(dock);
+
+  // A picture that had to load fades in when it comes (DESIGN.md "Page transitions"). One that has
+  // shown before (a re-render, the cache) and small marks do not: only what arrives late and large.
+  const shownPictures = new Set();
+  document.addEventListener("load", (e) => {
+    const img = e.target;
+    if (!(img instanceof HTMLImageElement)) return;
+    const src = img.currentSrc || img.src;
+    if (!src || src.startsWith("data:") || shownPictures.has(src)) return;
+    shownPictures.add(src);
+    if (img.width < 48 || img.height < 48 || root.classList.contains("arriving")) return;
+    img.classList.add("arrive");
+  }, true);
+
   const composer = window.SwarmComposer.create({
     dock,
     slot: composerSlot,
@@ -1394,12 +1501,7 @@
     isNative: Boolean(nativeHandler),
     getPlatform: () => appState.platform,
     hasHardwareKeyboard,
-    fetchJSON: (path) => {
-      if (window.location && window.location.protocol === "swarm:") {
-        return fetch(sameOriginFetchUrl(path)).then((r) => (r.ok ? r.json() : null));
-      }
-      return Promise.resolve(window.SwarmDemoComplete ? window.SwarmDemoComplete(path) : null);
-    },
+    fetchJSON: appJSON,
     getSafeTop,
     getLastUserText: () => {
       for (let i = appState.itemsOrder.length - 1; i >= 0; i -= 1) {
@@ -1445,47 +1547,89 @@
     const rows = block.steps.map((st) => {
       const status = CHECK_GLYPHS[st.status] ? st.status : "pending";
       const moving = status === "in_progress" && block.live;
-      return `<div class="check-row ${status}"><span class="live-icon">${statusGlyph(CHECK_GLYPHS[status])}</span>` +
+      return `<div class="check-row ${status}"><span class="live-icon">${statusGlyph(CHECK_GLYPHS[status], null)}</span>` +
         `<span class="check-title${moving ? " shimmer" : ""}">${esc(st.title)}</span></div>`;
     }).join("");
     return `<button class="checklist${block.joined ? " joined" : ""}" type="button" data-open-reasoning="${esc(block.turn || "")}">${rows}</button>`;
   }
 
-  // A member's mark wherever its name appears: its bloub in its color.
+  // A member's mark wherever its name appears: its bloub in its color, as the app sent it.
   function memberMarkHtml(member) {
-    const look = { shape: member.shape, face: member.face, color: member.color || metroColor(member.name) };
+    const look = { shape: member.shape, face: member.face, color: member.color, hollow: !!member.hollow };
     return `<span class="member-ref-icon">${window.Bloub.svg(look, 18)}</span>`;
   }
 
-  function memberRefHtml(member, conv) {
-    return `<span class="member-ref" role="link" data-open-member="${esc(conv)}">` +
-      `${memberMarkHtml(member)}<span class="member-ref-name">${esc(member.label || member.name)}</span></span>`;
+  // The one resolver from an @id, a board id, a conversation id or a display name to the agent:
+  // a member of this swarm first, else any board agent the app knows (`agentLooks`, from
+  // `/v1/agent-labels`, with the mark `AppModel.look(of:)` decided). Every chip on every page asks here.
+  // Unknown (an agent deleted since): `known: false`, a gray mark and the id itself.
+  function agentRef(token) {
+    const id = String(token || "").trim().replace(/^@/, "");
+    if (!id) return null;
+    const member = appState.members.find((m) => m.name === id || (m.conversation || m.id) === id) ||
+      appState.members.find((m) => m.label && m.label === id);
+    if (member && member.name) {
+      return { id: member.name, conv: member.conversation || member.id || "", label: member.label || member.name, look: member, known: true };
+    }
+    const looks = appState.agentLooks || {};
+    const agent = looks[id] || Object.values(looks).find((a) => a.label === id);
+    if (agent) return { id: agent.name || id, conv: agent.conversation || "", label: agent.label || agent.name || id, look: agent, known: true };
+    agentLabelsMissed();
+    return { id, conv: "", label: id, look: {}, known: false };
   }
 
-  // `name` in a message, when it names a member of this swarm, becomes a link to that member.
-  window.SwarmMarkdown.inlineCode = (text) => {
-    const name = text.trim();
-    const member = name && appState.members.find((m) => m.name === name);
-    const conv = member && (member.conversation || member.id);
-    if (!conv) return null;
-    return memberRefHtml(member, conv);
+  // An agent named in running text: its mark and name as one token that never breaks between them.
+  function agentChipHtml(ref, labelHtml, markHtml) {
+    const name = labelHtml != null ? labelHtml : esc(ref.label);
+    const open = ref.conv ? ` role="link" data-open-member="${esc(ref.conv)}"` : "";
+    return `<span class="member-ref${ref.known ? "" : " unknown"}"${open} title="@${esc(ref.id)}">` +
+      `${markHtml || memberMarkHtml(ref.look)}<span class="member-ref-name">${name}</span></span>`;
+  }
+
+  function memberRefHtml(member, conv) {
+    return agentChipHtml({ id: member.name || conv, conv, label: member.label || member.name, look: member, known: true });
+  }
+
+  // An @id, bare or alone in backticks (agents write `@id`); the backticks go with it.
+  const AGENT_ID_RE = /(^|[^\w@./&#-])(`?)@([A-Za-z][\w-]*[A-Za-z0-9])\2/g;
+  // Plain text (a tool row, a post title or preview) escaped, with every @id of an agent the app
+  // knows as its chip. `all`: an unknown @id too, as a gray mark and the id (the text is known to
+  // name agents there, as a tool's target is).
+  function agentTextHtml(text, all) {
+    let out = "";
+    let last = 0;
+    const src = String(text || "");
+    AGENT_ID_RE.lastIndex = 0;
+    for (let m; (m = AGENT_ID_RE.exec(src));) {
+      const ref = agentRef(m[3]);
+      if (!ref || (!ref.known && !all)) continue;
+      const at = m.index + m[1].length;
+      out += esc(src.slice(last, at)) + agentChipHtml(ref);
+      last = m.index + m[0].length;
+    }
+    return out + esc(src.slice(last));
+  }
+
+  // @id (bare, or alone in inline code): a member of this swarm, else any board agent the app knows,
+  // with its mark. Other inline code stays literal, a member's name in it too.
+  window.SwarmMarkdown.mention = (id) => {
+    const ref = agentRef(id);
+    return ref && ref.known ? agentChipHtml(ref) : null;
   };
-  // [name](conversation://<id>) (how agy names a worker) shows as that member with its mark; a
-  // conversation outside this swarm still opens, under the link's own text.
+  // [name](conversation://<id>) (how agy names a worker) shows as that agent with its mark; a
+  // conversation the app does not know still opens, under the link's own text.
   window.SwarmMarkdown.conversationLink = (conv, labelHtml) => {
-    const member = appState.members.find((m) => m.conversation === conv || m.id === conv);
-    if (member && member.name) return memberRefHtml(member, conv);
-    return `<span class="member-ref" role="link" data-open-member="${esc(conv)}">` +
-      `<span class="member-ref-icon">${window.Bloub.svg({ color: metroColor(conv) }, 18)}</span>` +
-      `<span class="member-ref-name">${labelHtml}</span></span>`;
+    const ref = agentRef(conv);
+    if (ref.known) return agentChipHtml(Object.assign({}, ref, { conv: ref.conv || conv }));
+    return agentChipHtml(Object.assign({}, ref, { conv, known: true }), labelHtml);
   };
   // Message text renders again when the members change, so names turn into links as members arrive.
   function membersKey() {
-    return appState.members.map((m) => `${m.name}:${m.label || ""}:${m.conversation || m.id || ""}:${m.color || ""}:${m.shape || ""}:${m.face || ""}`).join(",");
+    return (appState.agentLooksKey || "") + "|" + appState.members.map((m) => `${m.name}:${m.label || ""}:${m.conversation || m.id || ""}:${m.color || ""}:${m.shape || ""}:${m.face || ""}`).join(",");
   }
   function relevantMembersKey(text, requireBacktick) {
-    if (!text || !appState.members.length) return "";
-    if (requireBacktick && !text.includes("`") && !text.includes("conversation://")) return "";
+    if (!text || (!appState.members.length && !appState.agentLooksKey)) return "";
+    if (requireBacktick && !text.includes("`") && !text.includes("@") && !text.includes("conversation://")) return "";
     let out = "";
     for (const m of appState.members) {
       const conv = m.conversation || m.id || "";
@@ -1493,22 +1637,20 @@
         out += `${m.name}:${m.label || ""}:${m.conversation || m.id || ""}:${m.color || ""}:${m.shape || ""}:${m.face || ""},`;
       }
     }
-    return out;
+    return out + (appState.agentLooksKey || "");
   }
 
   // A member's name in a board card's headline or beside a post: its mark, and a
   // link into that member's conversation when it is still in the swarm.
-  function memberChipHtml(name, extraClass) {
-    const who = boardWho(name);
-    const member = appState.members.find((m) => m.name === who);
-    const conv = member && (member.conversation || member.id);
-    const mark = member
-      ? memberMarkHtml(member)
-      : `<span class="member-ref-icon">${window.Bloub.svg({ color: metroColor(who) }, 18)}</span>`;
+  // `subagent`: a subagent's report, whose sender is gone once its call returned: this agent's hollow clone.
+  function memberChipHtml(name, extraClass, subagent) {
+    const ref = agentRef(boardWho(name)) || { id: "", conv: "", label: "", look: {}, known: false };
+    const isMember = ref.known && appState.members.some((m) => m.name === ref.id);
+    const clone = !isMember && subagent ? cloneHtml(18) : "";
+    const mark = clone ? `<span class="member-ref-icon">${clone}</span>` : memberMarkHtml(ref.look);
     const cls = `board-who${extraClass ? ` ${extraClass}` : ""}`;
-    const shown = (member && member.label) || who;
-    if (!conv) return `<span class="${cls}">${mark}<span>${esc(shown)}</span></span>`;
-    return `<span class="${cls}" role="link" data-open-member="${esc(conv)}">${mark}<span>${esc(shown)}</span></span>`;
+    if (!ref.conv) return `<span class="${cls}">${mark}<span>${esc(ref.label)}</span></span>`;
+    return `<span class="${cls}" role="link" data-open-member="${esc(ref.conv)}">${mark}<span>${esc(ref.label)}</span></span>`;
   }
 
   // Board messages are frequent and mostly read in passing, so each one is a quiet row: a
@@ -1527,7 +1669,7 @@
       const who = boardWho(post.agent || "");
       if (!who) return "";
       const done = post.done ? `<span class="msg-done" aria-label="Done">${sym("check", 14)}</span>` : "";
-      return memberChipHtml(who, "lead") + done;
+      return memberChipHtml(who, "lead", post.subagent) + done;
     }
     const to = (leadingMentions(post.text).length ? leadingMentions(post.text) : (post.to || [])).map(boardWho);
     if (!to.length) return `<span class="board-who lead plain">Board</span>`;
@@ -1566,7 +1708,7 @@
     return `<div class="bpanel-row msg-row dir-${esc(post.dir)}" role="button" data-open-board-msg="${esc(key)}">` +
       `<span class="msg-dir">${sym(BOARD_DIR_GLYPH[post.dir] || "forum", 15)}</span>` +
       `<div class="bpanel-text">${boardWhoHtml(post)}` +
-      `${line ? `<span class="bpanel-line">${esc(line)}${more ? "…" : ""}</span>` : ""}</div></div>`;
+      `${line ? `<span class="bpanel-line">${agentTextHtml(line)}${more ? "…" : ""}</span>` : ""}</div></div>`;
   }
 
   const BOARD_PANEL_ROWS = 5;
@@ -1725,17 +1867,73 @@
   }
 
   // A sent message as text with its Markdown styled but every marker kept (SwarmMarkdown.renderSource):
-  // agy's mentions (@[/abs/path]) read as @name, a leading /command stands out.
-  const MENTION_ATOM = Object.assign(/@\[([^\]\n]+)\]/y, {
+  // a leading /command stands out, and "@<id>" naming an agent reads as "@<its name>", as the composer
+  // showed it when it was written.
+  const MENTION_ATOM = Object.assign(/@([A-Za-z][\w-]*[A-Za-z0-9])/y, {
     html(m) {
-      const path = m[1].replace(/\/+$/, "");
-      const name = path.split("/").pop() || m[1];
-      return `<span class="mention-chip" title="${esc(m[1])}">@${esc(name)}${/\/$/.test(m[1]) ? "/" : ""}</span>`;
+      const member = appState.members.find((x) => x.name === m[1]);
+      const label = (member && member.label) || appState.agentLabels[m[1]];
+      return label && label !== m[1]
+        ? `<span class="mention-chip" title="${esc(m[1])}">@${esc(label)}</span>`
+        : esc(m[0]);
     },
   });
+  // What the app answers at `path` (ChatWebHost serves it); outside the app (web-shots) SwarmDemoComplete stands in.
+  function appJSON(path) {
+    if (window.location && window.location.protocol === "swarm:") {
+      return fetch(sameOriginFetchUrl(path)).then((r) => (r.ok ? r.json() : null));
+    }
+    return Promise.resolve(window.SwarmDemoComplete ? window.SwarmDemoComplete(path) : null);
+  }
+  // Every board agent's name and mark (`Mentions.labels`). Asked again when text names an agent the
+  // page does not know yet (one spawned since), at most every 20 s, and retried while the host is
+  // not ready. Pages that drew chips render again when it arrives (`agentlooks`).
+  var agentLabelsAt = 0;
+  function loadAgentLabels(tries) {
+    agentLabelsAt = Date.now();
+    appJSON("/v1/agent-labels").then((res) => {
+      if (!res) throw new Error("no labels");
+      if (res.labels) appState.agentLabels = res.labels;
+      if (res.looks) {
+        // Keyed by the whole list (a color can change at the same length).
+        const json = JSON.stringify(res.looks);
+        let h = 5381;
+        for (let i = 0; i < json.length; i += 1) h = ((h * 33) ^ json.charCodeAt(i)) >>> 0;
+        const key = Object.keys(res.looks).length + ":" + h.toString(36);
+        if (key !== appState.agentLooksKey) {
+          appState.agentLooks = res.looks;
+          appState.agentLooksKey = key;
+          window.SwarmMarkdown.contextKey = membersKey();
+          if (appState.screen === "chat") scheduleChatRender({});
+          window.dispatchEvent(new Event("agentlooks"));
+        }
+      }
+      // Some workers' marks wait on their lead's swarm loading in the app: ask again.
+      if (res.pending && (tries || 0) < 6) setTimeout(() => loadAgentLabels((tries || 0) + 1), 2000);
+    }).catch(() => {
+      if ((tries || 0) < 5) setTimeout(() => loadAgentLabels((tries || 0) + 1), 1500);
+    });
+  }
+  function agentLabelsMissed() {
+    if (Date.now() - agentLabelsAt > 20000) setTimeout(() => loadAgentLabels(4), 0);
+  }
+  loadAgentLabels();
   function userTextHtml(text) {
     return window.SwarmMarkdown.renderSource(String(text || ""), MENTION_ATOM)
       .replace(/^\/([A-Za-z0-9][\w:.-]*)/, (all) => `<span class="slash-chip">${all}</span>`);
+  }
+
+  // A lone picture's box, from the size the runner or the composer gave it: fitted into 280 × 260
+  // (never enlarged), at least 80 × 60, so the conversation keeps its length while the picture loads.
+  const MEDIA_MAX_W = 280, MEDIA_MAX_H = 260, MEDIA_MIN_W = 80, MEDIA_MIN_H = 60;
+  function singleMediaBox(m) {
+    const w = Number(m.w), h = Number(m.h);
+    if (!(w > 0 && h > 0)) return null;
+    const scale = Math.min(1, MEDIA_MAX_W / w, MEDIA_MAX_H / h);
+    return {
+      w: Math.round(Math.min(MEDIA_MAX_W, Math.max(MEDIA_MIN_W, w * scale))),
+      h: Math.round(Math.min(MEDIA_MAX_H, Math.max(MEDIA_MIN_H, h * scale))),
+    };
   }
 
   function renderUserHtml(item, since, id) {
@@ -1752,7 +1950,9 @@
       parts.push(`<div class="user-media-grid ${cls}" data-media-urls="${esc(JSON.stringify(fullUrls))}">` +
         images.map((m, idx) => {
           const thumb = resolveMediaUrl(m.thumbUrl || m.url);
-          return `<button class="user-media-tile" type="button" data-media-idx="${idx}" aria-label="${esc(m.name || "Image")}">` +
+          const box = images.length === 1 ? singleMediaBox(m) : null;
+          const style = box ? ` style="width:${box.w}px;height:${box.h}px"` : "";
+          return `<button class="user-media-tile${box ? " sized" : ""}" type="button" data-media-idx="${idx}" aria-label="${esc(m.name || "Image")}"${style}>` +
             `<img src="${esc(thumb)}" alt="${esc(m.name || "Image")}" loading="lazy"></button>`;
         }).join("") + `</div>`);
     }
@@ -1775,9 +1975,24 @@
       }
     }
 
-    const sep = timeSepLabel(item.ts, since);
+    const day = daySepLabel(item.ts, since);
+    const clock = formatClock(item.ts);
+    let hasHeader = false;
+    if (item.brief && item.sender) {
+      const ref = agentRef(boardWho(item.sender));
+      const who = ref ? agentChipHtml(ref) : "";
+      const when = clock ? `<span class="turn-source-time">${esc(clock)}</span>` : "";
+      if (who || when) {
+        parts.unshift(`<div class="user-from">${who}${when}</div>`);
+        hasHeader = true;
+      }
+    } else if (needsTimeGap(item.ts, since, day)) {
+      parts.unshift(`<div class="user-time">${esc(clock)}</div>`);
+      hasHeader = true;
+    }
     const open = id && openFolds.has(id) ? " open" : "";
-    return (sep ? `<div class="time-sep">${esc(sep)}</div>` : "") + `<div class="block-user${open}">${parts.join("")}</div>`;
+    const withTime = day || hasHeader ? " with-time" : "";
+    return (day ? `<div class="time-sep">${esc(day)}</div>` : "") + `<div class="block-user${open}${withTime}">${parts.join("")}</div>`;
   }
 
   // A message of yours taller than half the screen shows its top, with Show More under it. Half
@@ -1840,7 +2055,7 @@
           shown.map((m, idx) => {
             const thumb = resolveMediaUrl(m.thumbUrl || m.url);
             return `<button class="pending-media-tile" type="button" data-media-idx="${idx}" aria-label="${esc(m.name || "Image")}">` +
-              `<img src="${esc(thumb)}" alt="${esc(m.name || "Image")}"></button>`;
+              `<img src="${esc(thumb)}" alt="${esc(m.name || "Image")}" loading="lazy"></button>`;
           }).join("") +
           (extra > 0 ? `<span class="pending-media-more">+${extra}</span>` : "") +
           `</div>`);
@@ -1863,7 +2078,7 @@
           shown.map((m, idx) => {
             const thumb = resolveMediaUrl(m.thumbUrl || m.url);
             return `<button class="pending-media-tile" type="button" data-media-idx="${idx}" aria-label="${esc(m.name || "Image")}">` +
-              `<img src="${esc(thumb)}" alt="${esc(m.name || "Image")}"></button>`;
+              `<img src="${esc(thumb)}" alt="${esc(m.name || "Image")}" loading="lazy"></button>`;
           }).join("") +
           (extra > 0 ? `<span class="pending-media-more">+${extra}</span>` : "") +
           `</div>`);
@@ -2014,19 +2229,73 @@
   }
 
   // Every message one agent sends another is the same kind of row, shown only when Display >
-  // Show Agent Messages is on, whoever sent it. Only what you typed is a blue bubble.
+  // Show Agent Messages is on, whoever sent it. Only what the user typed is a blue bubble.
   function hiddenAgentInbox() {
     return !appState.display.showAgentMessages;
   }
 
   function inboxPost(block) {
     const it = block.item;
-    return { id: it.id, dir: "in", agent: String(it.sender || "").replace(/^@/, ""), text: formatInbox(it.text || ""), ts: it.ts };
+    return { id: it.id, dir: "in", agent: String(it.sender || "").replace(/^@/, ""), text: formatInbox(it.text || ""), ts: it.ts,
+      subagent: Boolean(it.subagent) };
   }
 
-  function renderInboxHtml(block) {
+  // A turn the user did not start opens with one quiet line saying what started it (the user picked A,
+  // 2026-12-02): a short link mark, then the agents whose posts woke it (a tap opens the post), an
+  // alarm for a wake-up it set itself or a timer of its own, a terminal for a background job of its
+  // own, a worker whose turn failed in the warning color; the time at its end.
+  // A quarter circle: from above the first letter of the turn's text up to the middle of the line.
+  // Agentix's own mark (the app icon's pointer), for swarmd's notices.
+  const AGENTIX_MARK = `<svg class="turn-source-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 10.4L18.2 5.5c.8-.3 1.5.5 1.2 1.3L13.9 19.6c-.3.8-1.4.9-1.8.1L9.4 15c-.1-.2-.3-.4-.5-.5L4.4 12.2c-.8-.4-.7-1.5.2-1.8z"/></svg>`;
+  const SOURCE_LINK = `<svg class="turn-source-link" viewBox="0 0 10 10" aria-hidden="true"><path d="M0.75 10A9.25 9.25 0 0 1 10 0.75"/></svg>`;
+
+  function sourceClock(ts) {
+    return formatClock(ts);
+  }
+
+  function agentPrefixParts(ts, since, afterSource) {
+    const day = daySepLabel(ts, since);
+    const showClock = needsTimeGap(ts, since, day) && (Boolean(day) || !afterSource);
+    return { day, clock: showClock ? formatClock(ts) : "" };
+  }
+
+  function agentPrefixHtml(ts, since, afterSource) {
+    const { day, clock } = agentPrefixParts(ts, since, afterSource);
+    return (day ? `<div class="time-sep">${esc(day)}</div>` : "") +
+      (clock ? `<div class="turn-source turn-time">${SOURCE_LINK}<span class="turn-source-time">${esc(clock)}</span></div>` : "");
+  }
+
+  function renderSourceHtml(block, since) {
+    const seen = new Set();
+    const parts = block.items.map((it) => {
+      // swarmd's own posts (sender agentix), whatever they say: the Agentix mark and System.
+      const glyph = it.kind === "wake" ? (it.source === "task" ? "terminal" : "alarm") : it.source === "wake" ? "alarm"
+        : it.sender === "agentix" ? "system" : "";
+      const who = boardWho(it.sender);
+      const id = glyph ? `g:${glyph}` : `a:${who}`;
+      if (seen.has(id)) return "";
+      seen.add(id);
+      if (glyph === "system") return `<span class="turn-source-glyph">${AGENTIX_MARK}</span><span class="turn-source-system">System</span>`;
+      if (glyph) return `<span class="turn-source-glyph">${sym(glyph, 15)}</span>`;
+      // The chip opens that agent's conversation, as a chip in the text does. A sender the app cannot
+      // name shows nothing: the line keeps only its time.
+      const ref = agentRef(who);
+      if (!ref || (!ref.known && !it.subagent)) return "";
+      const member = ref.known && appState.members.some((m) => m.name === ref.id);
+      const clone = it.subagent && !member ? cloneHtml(18) : "";
+      const chip = agentChipHtml(ref, null, clone ? `<span class="member-ref-icon">${clone}</span>` : "");
+      return `<span class="turn-source-who">${chip}</span>`;
+    }).join("");
+    const day = daySepLabel(block.item.ts, since);
+    return (day ? `<div class="time-sep">${esc(day)}</div>` : "") +
+      `<div class="turn-source">${SOURCE_LINK}${parts}<span class="turn-source-time">${esc(sourceClock(block.item.ts))}</span></div>`;
+  }
+
+  function renderInboxHtml(block, since) {
     const post = inboxPost(block);
-    return `<div class="bpanel inbox-card">` +
+    const day = daySepLabel(block.item.ts, since);
+    return (day ? `<div class="time-sep">${esc(day)}</div>` : "") +
+      `<div class="bpanel inbox-card">` +
       renderBoardRowHtml(post, `${block.id}:0`).replace('class="bpanel-text"', 'class="bpanel-text inbox-body"') +
       `</div>`;
   }
@@ -2036,10 +2305,11 @@
       case "user":
         return renderUserHtml(block.item, ctx.since, block.id);
       case "inbox":
-        return renderInboxHtml(block);
+        return renderInboxHtml(block, ctx.since);
+      case "source":
+        return renderSourceHtml(block, ctx.since);
       case "agent": {
-        const sep = timeSepLabel(block.item.ts, ctx.since);
-        return (sep ? `<div class="time-sep">${esc(sep)}</div>` : "") +
+        return agentPrefixHtml(block.item.ts, ctx.since, ctx.afterSource) +
           `<div class="agent-body md">${window.SwarmMarkdown.render(block.item.text || "")}</div>`;
       }
       case "meta":
@@ -2200,13 +2470,19 @@
   function blockSignature(block, ctx) {
     if (block.type === "user") {
       const it = block.item;
-      return `u:${timeSepLabel(it.ts, ctx.since)}|${openFolds.has(block.id) ? 1 : 0}|${it.text || ""}|${it.local || ""}|${it.queued ? 1 : 0}|${it.live ? 1 : 0}|${JSON.stringify(it.media || [])}|${JSON.stringify(it.attachments || [])}`;
+      const day = daySepLabel(it.ts, ctx.since);
+      const clock = it.brief || needsTimeGap(it.ts, ctx.since, day) ? formatClock(it.ts) : "";
+      return `u:${it.brief ? `${it.sender}|${membersKey()}` : ""}|${day}|${clock}|${openFolds.has(block.id) ? 1 : 0}|${it.text || ""}|${it.local || ""}|${it.queued ? 1 : 0}|${it.live ? 1 : 0}|${JSON.stringify(it.media || [])}|${JSON.stringify(it.attachments || [])}`;
     }
     if (block.type === "agent") {
-      return `a:${timeSepLabel(block.item.ts, ctx.since)}|${block.item.text || ""}|${block.item.live ? 1 : 0}|${relevantMembersKey(block.item.text, true)}`;
+      const { day, clock } = agentPrefixParts(block.item.ts, ctx.since, ctx.afterSource);
+      return `a:${day}|${clock}|${block.item.text || ""}|${block.item.live ? 1 : 0}|${relevantMembersKey(block.item.text, true)}`;
     }
     if (block.type === "inbox") {
-      return `i:${block.item.text || ""}|${block.item.sender || ""}|${openFolds.has(block.id) ? 1 : 0}|${membersKey()}`;
+      return `i:${daySepLabel(block.item.ts, ctx.since)}|${block.item.text || ""}|${block.item.sender || ""}|${openFolds.has(block.id) ? 1 : 0}|${membersKey()}`;
+    }
+    if (block.type === "source") {
+      return `s:${daySepLabel(block.item.ts, ctx.since)}|${block.items.map((it) => `${it.id}:${it.sender || ""}:${it.source || ""}`).join(";")}|${sourceClock(block.item.ts)}|${membersKey()}`;
     }
     if (block.type === "board") {
       return `b:${membersKey()}|` +
@@ -2266,10 +2542,18 @@
     if (waits) right = `<span class="live-time">${item.ts ? `since ${esc(metaClock(item.ts))}` : ""}</span>`;
     else if (t.status === "failed") right = `<span class="live-state failed">${sym("error", 14)}</span>`;
     else if (t.status === "canceled") right = `<span class="live-state">${sym("block", 14)}</span>`;
-    const code = t.name === "run_command" || (t.act && /^(Ran|Running)\b/.test(t.act[1] || "") && /^Ran on |^Running on /.test(t.act[running ? 0 : 1] || ""));
-    return `<span class="live-icon">${sym(stepIcon(item), 16)}</span>` +
-      `<span class="live-act">${esc(act)}</span>` +
-      `<span class="live-detail${code && t.name !== "run_command" ? " mono" : ""}">${esc(detail)}</span>${right}`;
+    const code = t.name === "run_command" || (Array.isArray(t.act) && /^(Run|Ran|Running) on /.test(t.act[running ? 0 : 1] || ""));
+    const icon = (subagentCall(item) && cloneHtml(16)) || toolIconHtml(stepIcon(item), 16);
+    return `<span class="live-icon">${icon}</span>` +
+      `<span class="live-act">${toolTextHtml(t, act)}</span>` +
+      `<span class="live-detail${code && t.name !== "run_command" ? " mono" : ""}">${toolTextHtml(t, detail)}</span>${right}`;
+  }
+
+  // A tool row's words, with the agents it names as chips. An agentix tool's @target is an agent
+  // even when the app no longer knows it (gray mark and the id); other tools keep unknown @words.
+  const AGENT_TOOLS = /^(read_conversation|post_message|send_message|swarm)$/;
+  function toolTextHtml(t, text) {
+    return agentTextHtml(text, AGENT_TOOLS.test(String((t && t.name) || "")));
   }
 
   function phaseRowHtml(item) {
@@ -2312,7 +2596,7 @@
   // Entries come in one at a time at a steady pace, whatever the real gaps: the model often writes
   // several paragraphs or starts several tools at once, then works quietly for many seconds (in
   // agy's logs the median gap between steps is 7 s, and 28% come within 0.3 s of the one before).
-  // A step every 3 s, a thought line 5 s; a backlog of more than four halves it. The queue
+  // A step every 3 s, a thought line 5 s (the user); a backlog of more than four halves it. The queue
   // never holds up the answer: once the turn writes text the area goes (see closeTurn), whatever it
   // had still to show.
   const LIVE_BEAT = 3000;
@@ -2350,9 +2634,15 @@
     if (left > 0) syncStop.timer = setTimeout(syncStop, left + 50);
   }
 
+  // What the model itself wrote: a thought or text with words in it, a tool call, a question, an error.
+  function modelOutput(it) {
+    if (it.kind === "thought" || it.kind === "agent") return Boolean(String(it.text || "").trim());
+    return it.kind === "tool" || it.kind === "question" || it.kind === "error";
+  }
+
   function trackSend(items) {
     const now = Date.now();
-    const local = items.filter((it) => it.kind === "user" && it.local === "sending").pop();
+    const local = items.filter((it) => it.kind === "user" && it.local === "sending" && !it.queued).pop();
     if (local && !(sendPhases && sendPhases.local === local.id && sendPhases.session === appState.sessionId)) {
       sendPhases = {
         session: appState.sessionId, local: local.id, key: pendingContentKey(local), busy: appState.working,
@@ -2396,9 +2686,15 @@
       if (saved.prepSecs != null) p.prepMs = saved.prepSecs * 1000;
     }
     if (!p.first) {
-      // Only what comes after the message counts: the running turn's own next steps do not.
+      // Only what comes after the message counts: the running turn's own next steps do not. And only
+      // what the model wrote: a notice, another agent's message or an empty step came before it did.
       const after = saved ? items.slice(items.indexOf(saved) + 1) : p.busy ? [] : items;
-      if (after.some((it) => isNew(it) && it.kind !== "user")) p.first = now;
+      if (after.some((it) => isNew(it) && modelOutput(it))) {
+        p.first = now;
+        // The message was taken and answered between two looks (the app was away, or both came in one
+        // update): this device never saw the wait, so it shows no time until agy's own comes.
+        if (!p.taken || p.taken === now) p.blind = true;
+      }
     }
     if (p.first && !p.taken) p.taken = p.first;
     if (p.taken && !p.sent) p.sent = p.taken;
@@ -2416,47 +2712,132 @@
     return formatSpan(s);
   }
 
-  // The send's phases as entries of the live area, oldest first: sending, starting agy or loading the
-  // conversation (only when the runner had to), preparing (until agy took the message in), waiting
-  // for the first token. A phase in progress counts its time on the right; a finished one keeps it.
+  // The send's phases as entries of the live area, oldest first: send, start the agent or load the
+  // conversation (only when the runner had to), hand over (until the agent took the message in), wait
+  // for the model's first token. Plain verbs like the step rows (the user 2026-11-30). A phase in progress counts its time on the right; a finished one keeps it.
+  // How long a send phase may run before it shows as failed instead of waiting forever. A late
+  // answer still moves the card on: the phase then ends as usual.
+  const PHASE_LIMIT = {
+    "ph:send": [30000, "Not sent"],
+    "ph:start": [120000, "Agent didn't start"],
+    "ph:prep": [90000, "Agent didn't pick it up"],
+    "ph:ttft": [300000, "Model didn't reply"],
+  };
+
   function phaseEntries(p, now) {
     const out = [];
-    const add = (id, icon, running, doing, done, ms) =>
+    const add = (id, icon, running, doing, done, ms) => {
+      const limit = running && PHASE_LIMIT[id];
+      if (limit && ms > limit[0]) {
+        // The page may simply have missed the turn's progress (a runner that restarted): it loads
+        // the chat again once, and the line stays red unless something comes.
+        if (!p.timedOut) { p.timedOut = id; postToSwift({ action: "retryLoad" }); }
+        out.push({ kind: "phase", id, icon: "error", running: false, error: true, act: limit[1], secs: phaseSpan(ms), since: 0 });
+        return;
+      }
       out.push({ kind: "phase", id, icon, running, act: running ? doing : done, secs: ms == null ? "" : phaseSpan(ms), since: running ? now - ms : 0 });
-    add("ph:send", "arrow_upward", !p.sent, "Sending", "Sent", p.sent ? p.sent - p.t0 : null);
+    };
+    add("ph:send", "arrow_upward", !p.sent, "Send", "Send", p.sent ? p.sent - p.t0 : null);
     if (!p.sent) return out;
     const startKind = p.startKind || p.starting;
     const starting = Boolean(p.starting) && p.startMs == null && !p.taken;
     if (startKind) {
       const load = startKind === "load";
-      add("ph:start", "rocket_launch", starting, load ? "Loading conversation" : "Starting agy", load ? "Loaded conversation" : "Started agy",
+      add("ph:start", "rocket_launch", starting, load ? "Load conversation" : "Start agent", load ? "Load conversation" : "Start agent",
         p.startMs != null ? p.startMs : now - (p.startT0 || p.sent));
       if (starting) return out;
     }
     const startMs = p.startMs || 0;
     const from = p.sent + startMs;
     if (!p.taken) {
-      add("ph:prep", "hourglass_top", true, "Preparing", "Prepared", now - from);
+      add("ph:prep", "hourglass_top", true, "Hand over", "Hand over", now - from);
       return out;
     }
     const pending = (p.pendingMs != null ? p.pendingMs : p.taken - p.sent) - startMs;
-    add("ph:prep", "hourglass_top", false, "Preparing", "Prepared", Math.max(0, pending) + (p.prepMs || 0));
-    if (!p.first) add("ph:ttft", "bolt", true, "Waiting for first token", "First token", now - p.taken);
-    else add("ph:ttft", "bolt", false, "Waiting for first token", "First token", p.ttft || p.first - p.taken);
+    add("ph:prep", "hourglass_top", false, "Hand over", "Hand over", Math.max(0, pending) + (p.prepMs || 0));
+    if (!p.first) add("ph:ttft", "bolt", true, "Wait for model", "Wait for model", now - p.taken);
+    else add("ph:ttft", "bolt", false, "Wait for model", "Wait for model", p.ttft || (p.blind ? null : p.first - p.taken));
     return out;
   }
+
+  let hostHidden = false;
 
   const AFTER_TEXT_MS = 3000;
   const liveArea = {
     states: new WeakMap(), // each card's own state, by its element
+    tracked: new Set(),    // live states that may need a phase clock
+
+    stopClock(st) {
+      if (st && st.clock) {
+        clearInterval(st.clock);
+        st.clock = 0;
+      }
+    },
+
+    needsClock(st) {
+      if (!st || !st.el.isConnected || !st.phases || st.done || st.rest || hostHidden || document.hidden) return false;
+      return phaseEntries(st.phases, Date.now()).some((it) => it.running);
+    },
+
+    syncClock(st) {
+      if (!st) return;
+      if (!st.el.isConnected) {
+        this.stopClock(st);
+        this.tracked.delete(st);
+        return;
+      }
+      if (this.needsClock(st)) {
+        this.tracked.add(st);
+        if (!st.clock) st.clock = setInterval(() => this.tick(st), 100);
+      } else {
+        this.stopClock(st);
+        if (!st.phases || st.done) this.tracked.delete(st);
+      }
+    },
+
+    setHidden(hidden) {
+      for (const st of Array.from(this.tracked)) {
+        if (!st.el.isConnected) {
+          this.stopClock(st);
+          this.tracked.delete(st);
+          continue;
+        }
+        if (hidden || document.hidden) {
+          this.stopClock(st);
+        } else {
+          this.tick(st);
+          this.syncClock(st);
+        }
+      }
+    },
+
+    cleanup(el) {
+      const st = this.states.get(el);
+      if (st) {
+        this.stopClock(st);
+        clearTimeout(st.afterTimer);
+        clearTimeout(st.timer);
+        this.tracked.delete(st);
+        this.states.delete(el);
+      }
+    },
 
     update(el, block, animate) {
       let st = this.states.get(el);
+      // A card that comes in already resting (the turn's first words arrived with it) takes its
+      // resting size at once: easing it down from the working size the new markup has before
+      // "rest" is set made the block's entrance grow to that size, then drop to the rest.
+      const fresh = !st;
       // A timed send starts its own card, even where the turn it interrupted had one.
       const phases = block.phases || null;
       if (!st || (!block.rest && st.phases !== phases)) {
-        if (st) clearInterval(st.clock);
-        st = { el, phases, rows: new Map(), block: null, seen: new Set(), items: new Map(), order: [], last: -1e9, lastKind: "", timer: 0, look: "" };
+        if (st) {
+          this.stopClock(st);
+          clearTimeout(st.afterTimer);
+          clearTimeout(st.timer);
+          this.tracked.delete(st);
+        }
+        st = { el, phases, rows: new Map(), block: null, seen: new Set(), items: new Map(), order: [], last: -1e9, lastKind: "", timer: 0, clock: 0, look: "" };
         // A card that was resting (only the avatar) keeps its avatar; only the lines start over.
         const prev = el.querySelector(".live-area");
         if (prev && prev.classList.contains("rest")) {
@@ -2466,7 +2847,6 @@
           el.innerHTML = `<button class="live-area paned" type="button" data-open-reasoning="">` +
             `<span class="live-avatar"></span><div class="live-pane live-tools"></div></button>`;
         }
-        st.clock = setInterval(() => this.tick(st), 100);
         this.states.set(el, st);
       }
       st.block = block;
@@ -2489,7 +2869,7 @@
       st.rest = rest;
       area.classList.toggle("rest", st.rest);
       const toH = area.offsetHeight;
-      if (Math.abs(toH - fromH) > 1 && animate !== false && !reduceMotion.matches && !document.hidden && el.isConnected) {
+      if (!fresh && Math.abs(toH - fromH) > 1 && animate !== false && !reduceMotion.matches && !document.hidden && el.isConnected) {
         area.animate([{ height: `${fromH}px` }, { height: `${toH}px` }], { duration: 320, easing: "cubic-bezier(.2, .8, .2, 1)" });
         followBottom(360);
       }
@@ -2532,6 +2912,9 @@
         entries.push({ kind: "phase", id: "ph:work", icon: "more_horiz", running: true, act: "Working", secs: "" });
         st.seen.add("ph:work");
       }
+      // Only a run of steps that itself updated the progress shows it, under the avatar's line.
+      const touched = steps.some((it) => it.kind === "tool" && it.tool && Array.isArray(it.tool.act) && /^Updated? progress$/.test(it.tool.act[1]));
+      st.progress = touched ? progressRows(appState.progress) : [];
       st.items = new Map(entries.map((it) => [it.id, it]));
       st.order = entries.map((it) => it.id);
       const motion = animate !== false && !reduceMotion.matches && !document.hidden;
@@ -2550,6 +2933,7 @@
       }
       this.render(st, motion);
       this.pump(st);
+      this.syncClock(st);
     },
 
     // The conversation's own avatar, moving as the agent does.
@@ -2559,19 +2943,31 @@
       if (st.look === key) return;
       st.look = key;
       const slot = st.el.querySelector(".live-avatar");
-      if (slot) slot.innerHTML = look && look.shape ? window.Bloub.svg(look, 32) : "";
+      if (slot) {
+        slot.innerHTML = look && look.shape ? window.Bloub.svg(look, 32, { badge: false }) : "";
+        if (window.Bloub && window.Bloub.wake) window.Bloub.wake();
+      }
     },
 
     // A phase in progress counts its time.
     tick(st) {
-      if (!st.el.isConnected) { clearInterval(st.clock); return; }
-      if (!st.phases || st.done) return;
+      if (!st.el.isConnected) { this.stopClock(st); this.tracked.delete(st); return; }
+      if (!st.phases || st.done || st.rest || hostHidden || document.hidden) { this.stopClock(st); return; }
       const now = Date.now();
+      let anyRunning = false;
       for (const it of phaseEntries(st.phases, now)) {
+        // A phase that ran past its limit turns red: draw the card again.
+        const shown = st.items.get(it.id);
+        if (it.error && shown && !shown.error) { if (st.block) this.update(st.el, st.block); return; }
         if (!it.running) continue;
+        anyRunning = true;
         const r = st.rows.get(it.id);
         const t = r && r.querySelector(".live-time");
         if (t && t.textContent !== it.secs) t.textContent = it.secs;
+      }
+      if (!anyRunning) {
+        this.stopClock(st);
+        this.tracked.delete(st);
       }
     },
 
@@ -2597,18 +2993,25 @@
 
     render(st, motion) {
       const all = st.order.filter((id) => st.seen.has(id)).map((id) => st.items.get(id));
-      // Newest first.
-      const shown = all.slice(-LIVE_ROWS).reverse();
+      // Newest first. With a progress, the avatar's line and then every step of it.
+      const head = all.slice(-1);
+      const shown = st.progress.length ? head.concat(st.progress) : all.slice(-LIVE_ROWS).reverse();
       this.patchRows(st, shown, motion);
     },
 
     sig(st, it) {
+      if (it.kind === "progress") return progressRowSig(it);
       if (it.kind === "phase") return `ph|${it.act}|${it.running ? "" : it.secs}`;
       return it.kind === "thought-line" ? `t|${it.text}` : liveRowSig(it);
     },
 
     fill(st, r, it) {
       r.dataset.sig = this.sig(st, it);
+      if (it.kind === "progress") {
+        r.className = `live-row progress-row ${["working", "completed", "cancelled"].includes(it.step.status) ? it.step.status : "pending"}`;
+        r.innerHTML = progressRowHtml(it);
+        return;
+      }
       r.innerHTML = it.kind === "thought-line"
         ? `<span class="live-icon">${sym("lightbulb", 16)}</span><span class="live-thought-line">${esc(it.text)}</span>`
         : it.kind === "phase" ? phaseRowHtml(it) : liveRowHtml(it);
@@ -2628,6 +3031,8 @@
       const area = st.el.querySelector(".live-area");
       const keep = new Set(shown.map((it) => it.id));
       const motion = animate !== false && !reduceMotion.matches && !document.hidden;
+      // With a progress under it, the avatar's line changes in place: a cross-fade, nothing moves.
+      const fade = st.progress.length > 0;
       const before = new Map();
       if (motion) for (const [id, r] of st.rows) before.set(id, r.getBoundingClientRect().top);
       // A row that leaves holds its place, absolutely, and goes on down with the rest.
@@ -2646,7 +3051,7 @@
         if (!r) { r = this.row(st, it); entering.push(r); }
         pane.appendChild(r); // in order, newest first, after any leaving rows
         if (r.dataset.sig !== this.sig(st, it)) this.fill(st, r, it);
-        const newest = i === 0;
+        const newest = i === 0 && it.kind !== "progress";
         r.classList.toggle("newest", newest);
         r.classList.toggle("running", newest && liveRunning(it));
       });
@@ -2654,12 +3059,13 @@
       // runs. Rows sit at its top; once full, the oldest go past the bottom edge.
       const row = parseFloat(getComputedStyle(pane).getPropertyValue("--live-row")) || 24;
       const content = [...pane.children].reduce((h, r) => h + (r.classList.contains("leaving") ? 0 : r.offsetHeight), 0);
-      const max = LIVE_ROWS * row;
-      area.style.setProperty("--live-rows", LIVE_ROWS);
+      const lines = fade ? Math.max(LIVE_ROWS, shown.length) : LIVE_ROWS;
+      const max = lines * row;
+      area.style.setProperty("--live-rows", lines);
       // Resting, it holds nothing: the next turn's outline grows again from one line.
       st.rowsH = st.rest ? 0 : Math.min(max, Math.max(st.rowsH || 0, content));
       area.style.setProperty("--rows-h", `${st.rowsH}px`);
-      pane.classList.toggle("over", content > max + 1 || leaving.length > 0);
+      pane.classList.toggle("over", content > max + 1 || (leaving.length > 0 && !fade));
       if (!motion) {
         // The card takes its size at once (opening a chat, a snapshot): with its transitions held,
         // the outline does not grow from one line as if every step had just come in.
@@ -2670,6 +3076,14 @@
       }
       const ease = { duration: 320, easing: "cubic-bezier(.2,.8,.2,1)" };
       const done = (r) => { r.remove(); pane.classList.toggle("over", [...pane.children].reduce((h, x) => h + x.offsetHeight, 0) > max + 1); };
+      if (fade) {
+        for (const r of leaving) {
+          const a = r.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, fill: "forwards" });
+          a.onfinish = a.oncancel = () => done(r);
+        }
+        for (const r of entering) r.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260 });
+        return;
+      }
       // How far the kept rows moved down: the leaving rows go the same way, the entering one comes
       // down from above by as much.
       let shift = 0;
@@ -2694,20 +3108,67 @@
     },
   };
 
-  // One mark for a step's state in update_steps' checklist: every state fills the same 14px circle
-  // in a 16px box. Not started is a hollow circle, working the system's spinner, done a filled
+  // The agent's own progress (the board's `progress` tool), in the live area in place of its tool
+  // calls and thoughts: the steps it is working on (up to three) and the next one waiting. Agents sit
+  // on the step's own line; the full list is in the Overview. Nothing left to do: the steps come back.
+  function progressRows(progress) {
+    const groups = progress && Array.isArray(progress.groups) ? progress.groups : [];
+    // Every top-level step, finished ones too, in the agent's order: nothing folds away.
+    const steps = groups.flatMap((g) => (Array.isArray(g.steps) ? g.steps : [])).filter((st) => !st.indent);
+    return steps.map((step) => ({ kind: "progress", id: `p:${step.id}`, step }));
+  }
+
+  function progressFraction(step) {
+    if (step.count && step.count.total > 0) return Math.min(1, Math.max(0, step.count.current / step.count.total));
+    return typeof step.progress === "number" ? Math.min(1, Math.max(0, step.progress)) : null;
+  }
+
+  // One mark for a step's state wherever steps are listed (a progress, update_steps' checklist):
+  // every state fills the same 14px circle in a 16px box. Not started is a hollow circle, working a
+  // ring filled as far as its figure goes or, with no figure, the system's spinner, done a filled
   // circle with a check, cancelled a circle with a bar.
-  function statusGlyph(state) {
+  function statusGlyph(state, fraction) {
     const open = `<svg class="glyph ${state}" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">`;
     if (state === "completed") return `${open}<circle cx="8" cy="8" r="7" class="fill"/><path d="M4.9 8.2l2.1 2.1 4.1-4.5" fill="none" class="mark" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     if (state === "failed") return `${open}<circle cx="8" cy="8" r="7" class="fill"/><path d="M8 4.6v4.2M8 11.3v.1" fill="none" class="mark" stroke-width="1.6" stroke-linecap="round"/></svg>`;
     if (state === "cancelled") return `${open}<circle cx="8" cy="8" r="6.25" fill="none" class="line" stroke-width="1.5"/><path d="M5.3 8h5.4" fill="none" class="line" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+    if (state === "working" && fraction !== null && fraction !== undefined) {
+      const c = 2 * Math.PI * 5.9;
+      return `${open}<circle cx="8" cy="8" r="5.9" fill="none" stroke-width="2.2" class="track"/>` +
+        `<circle cx="8" cy="8" r="5.9" fill="none" stroke-width="2.2" stroke-linecap="round" class="arc" stroke-dasharray="${(c * Math.max(0.04, fraction)).toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 8 8)"/></svg>`;
+    }
     if (state === "working") {
       let spokes = "";
       for (let k = 0; k < 8; k++) spokes += `<path d="M8 1.2v3.3" transform="rotate(${k * 45} 8 8)" opacity="${(0.25 + 0.75 * k / 7).toFixed(2)}"/>`;
       return `${open}<g class="spokes" fill="none" stroke-width="1.7" stroke-linecap="round">${spokes}</g></svg>`;
     }
     return `${open}<circle cx="8" cy="8" r="6.25" fill="none" class="line" stroke-width="1.5"/></svg>`;
+  }
+
+  // A step's output as one small icon: a link's favicon over a link mark, else an image or file mark.
+  function progressOutIcon(path) {
+    const web = /^https?:\/\//i.test(path);
+    let host = "";
+    try { host = web ? new URL(path).host : ""; } catch (_) { host = ""; }
+    const mark = sym(web ? "link" : /\.(png|jpe?g|gif|webp|heic)$/i.test(path) ? "image" : "description", 15);
+    return `<span class="progress-out">${mark}${host ? `<img src="https://${esc(host)}/favicon.ico" alt="" onerror="this.remove()">` : ""}</span>`;
+  }
+
+  function progressRowSig(it) {
+    const st = it.step;
+    const marks = (st.involved || []).map((n) => { const m = appState.members.find((x) => x.name === n); return m ? `${m.color}${m.shape}${m.face}` : ""; }).join(",");
+    return `p|${st.path || ""}|${st.status}|${st.title}|${progressFraction(st)}|${(st.involved || []).join(",")}|${marks}`;
+  }
+
+  // In the conversation a step is one line and does not open (the card keeps its height); its
+  // figure, agents' roles and output are under the same step in the Overview.
+  function progressRowHtml(it) {
+    const st = it.step;
+    const state = ["working", "completed", "cancelled"].includes(st.status) ? st.status : "pending";
+    const marks = (st.involved || []).slice(0, 4).map((n) => appState.members.find((m) => m.name === n)).filter(Boolean).map(memberMarkHtml).join("");
+    return `<span class="live-icon">${statusGlyph(state, state === "working" ? progressFraction(st) : null)}</span>` +
+      `<span class="progress-title">${esc(st.title)}</span>${st.path ? progressOutIcon(st.path) : ""}` +
+      (marks ? `<span class="progress-marks">${marks}</span>` : "");
   }
 
   function liveRowSig(it) {
@@ -2763,7 +3224,12 @@
       clearPendingTray();
       composer.syncHeight();
       root.innerHTML = `<div class="empty-state"><span class="spinner"></span></div>`;
+      fromPlaceholder = true;
       return;
+    }
+    if (fromPlaceholder) {
+      fromPlaceholder = false;
+      queueMicrotask(() => { if (appState.screen === "chat") arrive(); });
     }
 
     const wasSticky = forceScrollBottom || stickToBottom;
@@ -2863,19 +3329,23 @@
     // The time of the latest message so far: what a time stamp measures the pause from. A turn's
     // meta block (its tool steps) is not a message.
     let lastTs = 0;
+    let prevVisibleType = "";
     for (let i = 0; i < blocks.length; i += 1) {
       const block = blocks[i];
       const since = lastTs || null;
-      if (block.type !== "meta") for (const it of block.items || []) if (it.ts > lastTs) lastTs = it.ts;
-      const ctx = { isLast: i === blocks.length - 1, since };
+      const afterSource = prevVisibleType === "source";
+      if (block.type !== "meta" && block.type !== "live") {
+        for (const it of block.items || []) if (it.ts > lastTs) lastTs = it.ts;
+        prevVisibleType = block.type;
+      }
+      const ctx = { isLast: i === blocks.length - 1, since, afterSource };
       const sig = blockSignature(block, ctx);
       keepIds.add(block.id);
 
       const key = blockKey(block);
       let entry = blockNodes.get(block.id);
       const text = block.type === "agent" ? block.item.text || "" : null;
-      const sepLabel = text !== null ? timeSepLabel(block.item.ts, since) : "";
-      const sepHtml = sepLabel ? `<div class="time-sep">${esc(sepLabel)}</div>` : "";
+      const sepHtml = text !== null ? agentPrefixHtml(block.item.ts, since, afterSource) : "";
       if (!entry) {
         const el = document.createElement("div");
         el.dataset.blockId = block.id;
@@ -2958,7 +3428,7 @@
       if (id === "live") {
         // The work area gives way to the text taking its place (its room kept by the spacer), so
         // that text starts where the area was.
-        liveArea.states.delete(entry.el);
+        liveArea.cleanup(entry.el);
         if (replacing && !preservePrepend && entry.el.isConnected) {
           crossfadeOut(entry.el);
           continue;
@@ -2969,6 +3439,7 @@
     }
     for (const [el, from] of grown) growHeight(el, from, true);
     hydrateRichContent(blocksSlot);
+    if (window.Bloub && window.Bloub.wake) window.Bloub.wake();
 
     // Question card
     const qSlot = transcriptEl.querySelector("[data-slot='question']");
@@ -3223,7 +3694,12 @@
       else if (/[$\\]$/.test(done)) tail = tail.replace(/(\$+|\\)$/, "");
     }
     if (((tail.match(/`/g) || []).length) % 2) tail = tail.endsWith("`") ? tail.slice(0, -1) : `${tail}\``;
-    if (((tail.match(/\*\*/g) || []).length) % 2) tail = tail.endsWith("**") ? tail.slice(0, -2) : `${tail}**`;
+    if (((tail.match(/\*\*/g) || []).length) % 2) {
+      // Closed after its last non-space character: "**每 **" is not bold, so its asterisks showed
+      // until the next character made it bold and they went (the shown text shrank).
+      const at = tail.lastIndexOf("**");
+      tail = /^\s*$/.test(tail.slice(at + 2)) ? tail.slice(0, at) : `${tail.replace(/\s+$/, "")}**`;
+    }
     return body.slice(0, body.length - last.length) + tail;
   }
 
@@ -3284,9 +3760,14 @@
 
   function streamStep(now) {
     streamRaf = 0;
-    const dt = Math.min(64, Math.max(0, now - streamLast));
+    // On the clock, not per frame: with 100 ms frames (a busy Mac) the text came in at half speed and
+    // the reasoning card had collapsed before the reply's first words were there. A stall longer than
+    // 250 ms is not caught up at once.
+    const dt = Math.min(250, Math.max(0, now - streamLast));
     streamLast = now;
     let grew = false;
+    const follow = stickToBottom && appState.screen === "chat";
+    const before = follow ? contentHeight() : 0;
     for (const entry of streams) {
       const s = entry.stream;
       const backlog = s.text.length - s.shown;
@@ -3298,7 +3779,7 @@
         setTimeout(() => settleStream(s), TEXT_FADE_MS + 40);
       }
     }
-    if (grew && stickToBottom && appState.screen === "chat") followBottom();
+    if (grew && follow) followNow(before);
     if (streams.size) streamRaf = requestAnimationFrame(streamStep);
   }
 
@@ -3342,6 +3823,7 @@
     if (!s.live || n >= s.text.length) {
       hydrateRichContent(s.body);
     }
+    if (window.Bloub && window.Bloub.wake) window.Bloub.wake();
   }
 
   // Once the text has caught up and faded in, its leftover spans go back to plain text.
@@ -3357,9 +3839,9 @@
   }
 
   // Wraps only the characters still fading in, one span per run shown in the same frame; the rest stay
-  // plain text, so a block holds a handful of spans. Wrapping every character made a long Markdown
-  // reply on the Mac run over 6,000 opacity animations at once: the web view stalled for 20 s with the
-  // text drawn as grey boxes, and its process was killed and reloaded.
+  // plain text, so a block holds a handful of spans. Build 50 wrapped every character: a long Markdown
+  // reply on the Mac ran over 6,000 opacity animations at once, the web view stalled for 20 s with the
+  // text drawn as grey boxes, and its process was killed and reloaded (telemetry, 2026-11-22).
   function fadeNewText(node, ts, now, initial) {
     const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, {
       acceptNode: (t) => (t.parentElement && t.parentElement.closest(".katex, .md-mermaid, .agent-embed, .md-carousel-nav, .sym") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
@@ -3411,25 +3893,65 @@
 
   // ---- Home View ------------------------------------------------------------
 
+  let lastHomeActiveHtml = null;
+  let lastHomeErrorText = null;
+
   function renderHome() {
+    requestAnimationFrame(reportDock);
+    const existing = root.querySelector(".home-view");
+    const active = appState.home.active || [];
+    const activeRowsHtml = active.length
+      ? active.map((s) =>
+          `<button class="home-active-row" type="button" data-open-session="${esc(s.id)}">` +
+          `${renderStateGlyph(s.waitingOnYou ? "asking" : (s.working ? "working" : "waiting"), "var(--ink3)")}` +
+          `<span class="home-active-text"><span class="home-active-title">${esc(s.title || "")}</span>` +
+          `${s.preview ? `<span class="home-active-sub">${agentTextHtml(s.preview)}</span>` : ""}</span></button>`
+        ).join("")
+      : "";
+    const errorText = appState.home.error || "";
+
+    if (existing) {
+      if (activeRowsHtml !== lastHomeActiveHtml) {
+        lastHomeActiveHtml = activeRowsHtml;
+        let activeEl = existing.querySelector(".home-active");
+        if (activeRowsHtml) {
+          if (!activeEl) {
+            activeEl = document.createElement("div");
+            activeEl.className = "home-active";
+            const errEl = existing.querySelector(".home-error");
+            existing.insertBefore(activeEl, errEl || null);
+          }
+          activeEl.innerHTML = activeRowsHtml;
+        } else if (activeEl) {
+          activeEl.remove();
+        }
+      }
+      if (errorText !== lastHomeErrorText) {
+        lastHomeErrorText = errorText;
+        let errEl = existing.querySelector(".home-error");
+        if (errorText) {
+          if (!errEl) {
+            errEl = document.createElement("div");
+            errEl.className = "home-error";
+            existing.appendChild(errEl);
+          }
+          errEl.textContent = errorText;
+        } else if (errEl) {
+          errEl.remove();
+        }
+      }
+      return;
+    }
+
     transcriptEl = null;
     blockNodes.clear();
     clearPendingTray();
     composer.syncHeight();
+    lastHomeActiveHtml = activeRowsHtml;
+    lastHomeErrorText = errorText;
 
-    const active = appState.home.active || [];
-    const activeHtml = active.length
-      ? `<div class="home-active">${active.map((s) =>
-          `<button class="home-active-row" type="button" data-open-session="${esc(s.id)}">` +
-          `${renderStateGlyph(s.waitingOnYou ? "asking" : (s.working ? "working" : "waiting"), "var(--ink3)")}` +
-          `<span class="home-active-text"><span class="home-active-title">${esc(s.title || "")}</span>` +
-          `${s.preview ? `<span class="home-active-sub">${esc(s.preview)}</span>` : ""}</span></button>`
-        ).join("")}</div>`
-      : "";
-
-    const errorHtml = appState.home.error
-      ? `<div class="home-error">${esc(appState.home.error)}</div>`
-      : "";
+    const activeHtml = activeRowsHtml ? `<div class="home-active">${activeRowsHtml}</div>` : "";
+    const errorHtml = errorText ? `<div class="home-error">${esc(errorText)}</div>` : "";
 
     root.innerHTML = `<div class="home-view"><h1 class="home-title">What are we working on?</h1>${activeHtml}${errorHtml}</div>`;
     window.scrollTo(0, 0);
@@ -3555,7 +4077,7 @@
       return;
     }
 
-    root.innerHTML = `<div class="empty-state"><span class="spinner"></span></div>`;
+    root.innerHTML = `<div class="empty-state waits"><span class="spinner"></span></div>`;
     const versionedUrl = msg.updatedAt && /^swarm:\/\/api\//i.test(url) && !url.includes("?")
       ? `${url}?v=${encodeURIComponent(String(msg.updatedAt))}`
       : url;
@@ -3565,7 +4087,11 @@
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.text();
       })
-      .then(paintLoaded)
+      .then((text) => {
+        paintLoaded(text);
+        // The document replaces the spinner: it fades in where it stands.
+        if (token === artifactFetchToken && appState.screen === "artifact" && root.firstElementChild) root.firstElementChild.classList.add("arrive");
+      })
       .catch((err) => {
         if (token !== artifactFetchToken || appState.screen !== "artifact") return;
         root.classList.remove("artifact-kind-html");
@@ -3666,8 +4192,7 @@
         const slides = track.querySelectorAll(".md-carousel-slide");
         const cur = Number(carousel.dataset.carouselIdx || "0");
         const next = Math.max(0, Math.min(slides.length - 1, cur + Number(carDirBtn.dataset.carouselDir || "0")));
-        applyCarouselNavState(carousel, next, slides.length);
-        track.scrollTo({ left: next * track.clientWidth, behavior: reduceMotion.matches ? "auto" : "smooth" });
+        goToSlide(carousel, track, next, slides.length);
       }
       return;
     }
@@ -3678,8 +4203,7 @@
       if (track) {
         const slides = track.querySelectorAll(".md-carousel-slide");
         const next = Math.max(0, Math.min(slides.length - 1, Number(carDotBtn.dataset.carouselTo || "0")));
-        applyCarouselNavState(carousel, next, slides.length);
-        track.scrollTo({ left: next * track.clientWidth, behavior: reduceMotion.matches ? "auto" : "smooth" });
+        goToSlide(carousel, track, next, slides.length);
       }
       return;
     }
@@ -4098,6 +4622,15 @@
   }
 
   function scheduleSelectionSync() {
+    const ae = document.activeElement;
+    if (ae && ((ae.classList && ae.classList.contains("composer-input")) || (ae.closest && ae.closest(".composer-input")))) {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || (sel.anchorNode && ae.contains(sel.anchorNode))) {
+        if (selectionReplyBtn && !selectionReplyBtn.hidden) hideSelectionPill();
+        if (lastCanReplySent && lastCanReplySent !== "[false,[]]") syncNativeSelectionState(false);
+        return;
+      }
+    }
     if (selectionRaf) return;
     selectionRaf = requestAnimationFrame(syncSelectionUI);
   }
@@ -4226,6 +4759,230 @@
     });
   }
 
+  // ---- Swipe to quote ------------------------------------------------------
+  // A block of a message (paragraph, list item, heading, table row, code block, displayed formula; a
+  // bubble or inbox message as a whole) dragged to the left follows the finger, a reply mark fades in
+  // beside it, and past SWIPE_QUOTE_AT it is added to the composer as a "> " quote (once: the same
+  // block again adds nothing). Nothing is sent and the keyboard stays down. Vertical scrolling, the
+  // drawers' edge strips, a selection, and a code block, table or formula that can still scroll to
+  // the left keep the gesture. The Mac and an iPad trackpad get the same from a two-finger swipe.
+  const SWIPE_QUOTE_AT = 60;
+  // The drawers' edge strips (--edge-swipe, Space.edgeSwipe): a touch starting there is theirs.
+  const swipeEdge = () => parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--edge-swipe")) || 56;
+  const swipeMark = document.createElement("div");
+  swipeMark.className = "swipe-mark";
+  swipeMark.innerHTML = sym("reply", 18);
+  swipeMark.hidden = true;
+  document.body.append(swipeMark);
+
+  function swipeBlockAt(target) {
+    const el = target && target.closest ? target : target && target.parentElement;
+    if (!el || appState.screen !== "chat" || appState.readOnly) return null;
+    if (el.closest("a, button, input, textarea, [contenteditable], .member-ref, [data-open-member], details > summary")) return null;
+    const bubble = el.closest(".block-user .user-text, .inbox-card");
+    if (bubble) return { el: bubble, kind: bubble.classList.contains("user-text") ? "user" : "inbox" };
+    const body = el.closest(".agent-body");
+    if (!body) return null;
+    const unit = el.closest(".md-code, .md-mermaid, .md-math, .katex-display, tr, li, h1, h2, h3, h4, h5, h6, p, .md-alert, blockquote");
+    if (unit && body.contains(unit)) {
+      if (unit.classList.contains("katex-display")) return { el: unit.closest(".md-math") || unit, kind: "block" };
+      return { el: unit, kind: unit.tagName === "TR" ? "row" : "block" };
+    }
+    let top = el;
+    while (top.parentElement && top.parentElement !== body) top = top.parentElement;
+    return top !== body ? { el: top, kind: "block" } : null;
+  }
+
+  function swipeQuoteText(hit) {
+    const el = hit.el;
+    if (hit.kind === "user" || hit.kind === "inbox") return extractMessageText(el.closest(".block-user") || el);
+    if (el.classList.contains("md-code")) {
+      const code = (el.querySelector("pre code")?.textContent || "").replace(/\n+$/, "");
+      const lang = (el.querySelector(".md-code-lang")?.textContent || "").trim();
+      return code ? "```" + (lang && lang !== "code" ? lang : "") + "\n" + code + "\n```" : "";
+    }
+    if (el.classList.contains("md-mermaid")) {
+      const src = el.dataset.mermaidSrc || "";
+      return src ? "```mermaid\n" + src.trim() + "\n```" : "";
+    }
+    if (hit.kind === "row") {
+      // Each cell on its own line under its column's name, when the table has one.
+      const table = el.closest("table");
+      const heads = el.parentElement && el.parentElement.tagName === "TBODY"
+        ? [...(table?.querySelectorAll("thead th") || [])].map((th) => trimSelectionText(plainText(th.cloneNode(true))))
+        : [];
+      return [...el.children].map((cell, i) => {
+        const value = trimSelectionText(plainText(cell.cloneNode(true))).replace(/\s*\n\s*/g, " ");
+        return heads[i] ? `${heads[i]}: ${value}` : value;
+      }).filter(Boolean).join("\n");
+    }
+    const clone = el.cloneNode(true);
+    if (el.tagName === "LI") clone.querySelectorAll("ul, ol").forEach((n) => n.remove());
+    clone.querySelectorAll(".md-code-head, .md-carousel-nav, .embed-expand-btn").forEach((n) => n.remove());
+    return trimSelectionText(plainText(clone));
+  }
+
+  // What moves: a table row's cells (a row itself takes no transform in WebKit), else the block.
+  const swipeTargets = (hit) => (hit.kind === "row" ? [...hit.el.children] : [hit.el]);
+
+  // A horizontal scroller around the touch (a wide table, code, a formula) that can still scroll
+  // toward the swipe (content to its right) keeps the swipe for itself.
+  function swipeScrollerWants(target) {
+    const stop = target.closest && target.closest(".agent-body, .block-user, .inbox-card");
+    for (let el = target.closest ? target : target.parentElement; el && el !== stop; el = el.parentElement) {
+      if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== "visible" &&
+          el.scrollLeft + el.clientWidth < el.scrollWidth - 1) return true;
+    }
+    return false;
+  }
+
+  let swipe = null;
+
+  // A trackpad's travel past the threshold: the block goes at most this much further, and each
+  // point harder to win than the last.
+  const SWIPE_WHEEL_OVER = 24;
+
+  function swipeMove(dx) {
+    if (!swipe) return;
+    const pull = Math.max(0, -dx);
+    const over = pull - SWIPE_QUOTE_AT;
+    // 1:1 up to the threshold, then a rubber band (a finger: linear; a trackpad: to a limit).
+    const shown = over <= 0 ? pull : SWIPE_QUOTE_AT + (swipe.touch ? over * 0.3 : SWIPE_WHEEL_OVER * (1 - Math.exp(-over / SWIPE_WHEEL_OVER)));
+    for (const t of swipe.targets) t.style.transform = shown ? `translateX(${-shown}px)` : "";
+    const armed = pull >= SWIPE_QUOTE_AT;
+    if (armed !== swipe.armed) {
+      swipe.armed = armed;
+      if (armed) postToSwift({ action: "haptic", style: "light" });
+    }
+    const r = swipe.rect;
+    const p = Math.min(1, shown / SWIPE_QUOTE_AT);
+    swipeMark.hidden = false;
+    swipeMark.style.left = `${Math.round(r.right - 14 - Math.min(shown, SWIPE_QUOTE_AT) / 2)}px`;
+    swipeMark.style.top = `${Math.round(Math.max(r.top, Math.min(r.bottom, r.top + r.height / 2)) - 14)}px`;
+    swipeMark.style.opacity = String(p);
+    swipeMark.style.transform = `scale(${0.6 + 0.4 * p})`;
+    swipeMark.classList.toggle("armed", armed);
+  }
+
+  function swipeEnd(commit) {
+    const s = swipe;
+    swipe = null;
+    if (!s) return;
+    if (s.engaged) window.SwarmTrace?.log("swipe", { end: s.touch ? "touch" : fingersDown ? "fingers down" : "wheel", armed: s.armed, quote: Boolean(commit && s.armed) });
+    if (s.engaged) {
+      for (const t of s.targets) {
+        t.classList.add("swipe-back");
+        t.style.transform = "";
+        const done = () => { t.classList.remove("swipe-back"); t.removeEventListener("transitionend", done); };
+        t.addEventListener("transitionend", done);
+        setTimeout(done, 400); // design-lint: allow (fallback for a transition that never ends, past --t-slow)
+      }
+      swipeMark.classList.add("swipe-back");
+      swipeMark.style.opacity = "0";
+      swipeMark.style.transform = "scale(0.6)";
+      setTimeout(() => { if (!swipe) { swipeMark.hidden = true; swipeMark.classList.remove("swipe-back", "armed"); } }, 300); // design-lint: allow (hides the mark after its --t-slow fade)
+    }
+    if (commit && s.armed) {
+      const text = swipeQuoteText(s.hit);
+      if (text) composer.insertQuote(text, { focus: !s.touch, unique: true });
+    }
+  }
+
+  function swipeBegin(target, x, y, touch) {
+    if (swipe) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+    const hit = swipeBlockAt(target);
+    if (!hit) return;
+    swipe = { hit, x0: x, y0: y, touch, engaged: false, armed: false, scroller: swipeScrollerWants(target.closest ? target : target.parentElement),
+      targets: swipeTargets(hit), rect: null };
+  }
+
+  // Engages once the move is clearly horizontal and to the left; any clear vertical move first gives
+  // the touch to the scroll view for good.
+  function swipeDecide(dx, dy) {
+    if (!swipe || swipe.engaged) return Boolean(swipe && swipe.engaged);
+    const ax = Math.abs(dx), ay = Math.abs(dy);
+    if (ay > 10 && ay >= ax) { swipe = null; return false; }
+    if (ax < 10) return false;
+    // A selection being made or dragged is not a swipe. (A long press that starts one cancels the
+    // touch in WebKit, which ends the swipe as well.)
+    const sel = window.getSelection();
+    if (dx > 0 || ax < ay * 1.5 || swipe.scroller || (sel && !sel.isCollapsed && sel.toString().trim())) { swipe = null; return false; }
+    swipe.engaged = true;
+    swipe.rect = swipe.hit.el.getBoundingClientRect();
+    hideSelectionPill();
+    return true;
+  }
+
+  document.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) { swipeEnd(false); return; }
+    const t = e.touches[0];
+    const edge = swipeEdge();
+    if (t.clientX < edge || t.clientX > window.innerWidth - edge) return;
+    swipeBegin(e.target, t.clientX, t.clientY, true);
+  }, { passive: true });
+  document.addEventListener("touchmove", (e) => {
+    if (!swipe || !swipe.touch) return;
+    if (e.touches.length !== 1) { swipeEnd(false); return; }
+    const t = e.touches[0];
+    const dx = t.clientX - swipe.x0, dy = t.clientY - swipe.y0;
+    if (!swipeDecide(dx, dy)) return;
+    if (e.cancelable) e.preventDefault();
+    swipeMove(dx);
+  }, { passive: false });
+  document.addEventListener("touchend", () => { if (swipe && swipe.touch) swipeEnd(true); }, { passive: true });
+  document.addEventListener("touchcancel", () => { if (swipe && swipe.touch) swipeEnd(false); }, { passive: true });
+  // A swipe is not a tap on the link or member chip it started on.
+  let swipeSwallowClick = -1e9;
+  document.addEventListener("touchend", () => { if (swipe && swipe.engaged) swipeSwallowClick = performance.now(); }, { capture: true, passive: true });
+  document.addEventListener("click", (e) => {
+    if (performance.now() - swipeSwallowClick < 400) { e.preventDefault(); e.stopPropagation(); } // design-lint: allow (a tap's click follows its touchend within this)
+  }, true);
+
+  // Two fingers on a trackpad: wheel events with deltaX, which carry no phase. On the Mac the app
+  // reads the phases of the real events and tells the page (`trackpad`) before the wheel event:
+  // while the fingers are down the block follows them, however slow or still; when they lift it
+  // springs back, and the momentum that follows is swallowed instead of pushing the block or
+  // starting a new swipe. Without that (iPad, a mouse's side wheel) a short quiet spell ends it.
+  let wheelQuiet = 0;
+  let fingersDown = false;
+  let wheelCoasting = false;
+  function quietThen(fn) {
+    clearTimeout(wheelQuiet);
+    wheelQuiet = setTimeout(fn, 140); // design-lint: allow (a wheel gesture without phases has no end event; quiet this long ends it)
+  }
+  function trackpad(state) {
+    window.SwarmTrace?.log("trackpad", { state, swipe: swipe && !swipe.touch ? Math.round(-swipe.wheelX) : undefined });
+    fingersDown = state === "down";
+    if (state === "down") { clearTimeout(wheelQuiet); wheelCoasting = false; return; }
+    if (swipe && !swipe.touch) swipeEnd(true);
+    wheelCoasting = state === "lift";
+    if (wheelCoasting) quietThen(() => { wheelCoasting = false; });
+  }
+  window.addEventListener("wheel", (e) => {
+    if (e.ctrlKey) return;
+    const horizontal = Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.5;
+    if (wheelCoasting) {
+      if (horizontal && e.cancelable) e.preventDefault();
+      quietThen(() => { wheelCoasting = false; });
+      return;
+    }
+    if (!swipe) {
+      if (!horizontal || e.deltaX <= 0) return;
+      swipeBegin(e.target, 0, 0, false);
+      if (!swipe) return;
+      swipe.wheelX = 0;
+      if (!swipeDecide(-11, 0)) return;
+    } else if (swipe.touch) return;
+    if (e.cancelable) e.preventDefault();
+    // Never further than the rubber band can show, so a swipe back answers at once.
+    swipe.wheelX = Math.max(-(SWIPE_QUOTE_AT + 4 * SWIPE_WHEEL_OVER), Math.min(0, swipe.wheelX - e.deltaX));
+    swipeMove(swipe.wheelX);
+    if (fingersDown) clearTimeout(wheelQuiet);
+    else quietThen(() => swipeEnd(true));
+  }, { passive: false });
+
   function pickContextAction(action) {
     const text = activeContextText;
     const code = activeContextCode;
@@ -4274,9 +5031,19 @@
     }
   });
 
-  // Layered Escape: msgContextMenu -> selectionReplyBtn + clear selection -> openMenu -> target -> quote -> stop
+  // Single document-level keyboard shortcuts:
+  // - Enter while voice recording -> stop, keep the text and focus the message box
+  // - Enter with a draft while no field has the cursor -> send it
+  // - Layered Escape: msgContextMenu -> selectionReplyBtn + clear selection -> voice -> openMenu -> target -> quote -> stop
   document.addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229 || e.which === 229 || composer.isComposingRecently()) return;
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (composer.handleVoiceEnter() || composer.handleUnfocusedEnter()) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
     if (e.key !== "Escape") return;
     if (msgContextMenu && !msgContextMenu.hidden) {
       e.preventDefault();
@@ -4318,6 +5085,16 @@
   // - Blank area inside WKWebView: suppress WebKit Reload menu.
   document.addEventListener("contextmenu", (e) => {
     if (e.target.closest && e.target.closest(".composer-input")) return;
+    const voiceBtn = e.target.closest && e.target.closest(".voice-btn");
+    if (voiceBtn) {
+      e.preventDefault();
+      const r = voiceBtn.getBoundingClientRect();
+      postToSwift({
+        action: "voiceInputMenu",
+        rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+      });
+      return;
+    }
     // A link gets the system's link menu (open, open in browser, copy link) from ChatWebHost.
     if (nativeHandler && e.target.closest && e.target.closest("a[href]")) return;
     const msgEl = e.target.closest && e.target.closest(MSG_CONTEXT_SELECTOR);
@@ -4360,6 +5137,10 @@
 
   // ---- Swift -> JS Message Router -------------------------------------------
 
+  document.addEventListener("visibilitychange", () => {
+    liveArea.setHidden(hostHidden || document.hidden);
+  });
+
   function applySessionMeta(msg) {
     if (typeof msg.title === "string") appState.title = msg.title;
     if (typeof msg.isWorker === "boolean") appState.isWorker = msg.isWorker;
@@ -4374,9 +5155,22 @@
     if (typeof msg.engine === "string") appState.engine = msg.engine;
     if (typeof msg.folder === "string") appState.folderLabel = msg.folder;
     if ("target" in msg) appState.target = msg.target || null;
-    if (Array.isArray(msg.members)) { appState.members = msg.members; window.Bloub.setMembers(msg.members); }
-    if ("look" in msg) { appState.look = msg.look || null; if (msg.look) window.Bloub.setMembers([msg.look]); }
+    const hasMembers = Array.isArray(msg.members);
+    if (hasMembers) {
+      appState.members = msg.members;
+      const key = membersKey();
+      // Another chat or a member came or went: the board's names and marks again (at most every 20 s).
+      if (key !== window.SwarmMarkdown.contextKey) agentLabelsMissed();
+      window.SwarmMarkdown.contextKey = key;
+    }
+    if ("look" in msg) appState.look = msg.look || null;
+    if (hasMembers || ("look" in msg && appState.look)) {
+      const batch = hasMembers ? msg.members.slice() : [];
+      if (appState.look) batch.push(appState.look);
+      window.Bloub.setMembers(batch);
+    }
     if (Array.isArray(msg.artifacts)) appState.artifacts = msg.artifacts;
+    if ("progress" in msg) appState.progress = msg.progress || null;
     if (typeof msg.connection === "string") renderConnection(msg.connection);
 
     // Support string state ("loading" | "working" | "asking" | "idle" | "error") and object state
@@ -4407,7 +5201,8 @@
   function handleCommand(name, payload) {
     switch (name) {
       case "focus":
-        composer.focus();
+        // Recording owns the composer; the cursor comes back when it ends.
+        if (composer.getVoiceState().phase === "idle") composer.focus();
         break;
       case "openMenu":
         composer.openMenu(payload);
@@ -4419,6 +5214,9 @@
         break;
       case "pickModel":
         composer.pickModel(payload);
+        break;
+      case "toggleVoice":
+        composer.toggleVoice();
         break;
       case "submitQueue":
         composer.submit("queue");
@@ -4506,6 +5304,16 @@
         applyTheme(msg.theme);
         break;
 
+      case "setHidden": {
+        const nextHidden = Boolean(msg.hidden);
+        if (hostHidden === nextHidden) break;
+        hostHidden = nextHidden;
+        document.documentElement.classList.toggle("host-hidden", hostHidden);
+        if (window.Bloub && window.Bloub.setPaused) window.Bloub.setPaused(hostHidden);
+        liveArea.setHidden(hostHidden);
+        break;
+      }
+
       case "display":
         appState.display = Object.assign({}, appState.display, msg.display || {});
         applyTextScale();
@@ -4587,6 +5395,7 @@
 
       case "setSession": {
         const changed = appState.screen !== "chat" || appState.sessionId !== msg.sessionId;
+        if (changed) loadAgentLabels();
         delete document.documentElement.dataset.mode;
         root.classList.remove("artifact-kind-html");
         appState.artifactKey = "";
@@ -4598,13 +5407,18 @@
         appState.question = null;
         appState.error = null;
         appState.loading = false;
-        if (changed) appState.artifacts = [];
+        if (changed) {
+          appState.artifacts = [];
+          if (window.Bloub && window.Bloub.reset) window.Bloub.reset();
+        }
         applySessionMeta(msg);
 
         if (changed) {
           floorTotal = 0;
           setFloor(0);
           openFolds.clear();
+          const prevLive = blockNodes.get("live");
+          if (prevLive) liveArea.cleanup(prevLive.el);
           blockNodes.clear();
           clearPendingTray();
           itemSeenBatch.clear();
@@ -4657,24 +5471,41 @@
       case "patch": {
         if (appState.screen !== "chat") break;
         if (msg.sessionId && msg.sessionId !== appState.sessionId) break;
+        const hasRemove = Array.isArray(msg.remove) && msg.remove.length > 0;
+        const hasUpsert = Array.isArray(msg.upsert) && msg.upsert.length > 0;
+        const checkQuestion = "question" in msg || (msg.state && typeof msg.state === "object" && "question" in msg.state);
+        const checkProgress = "progress" in msg;
+        const checkLook = "look" in msg;
+        const checkMembers = Array.isArray(msg.members);
+        const checkArtifacts = Array.isArray(msg.artifacts);
+        const prevHasOlder = appState.hasOlder;
+        const prevLoading = appState.loading;
+        const prevError = appState.error;
+        const prevWorking = appState.working;
+        const prevQuestion = checkQuestion ? JSON.stringify(appState.question) : "";
+        const prevProgress = checkProgress ? JSON.stringify(appState.progress) : "";
+        const prevLook = checkLook && appState.look ? `${appState.look.shape}/${appState.look.face}/${appState.look.color}` : "";
+        const prevMembers = checkMembers ? membersKey() : "";
+        const prevArtifacts = checkArtifacts ? JSON.stringify(appState.artifacts) : "";
+
         applySessionMeta(msg);
 
         const prevFirst = appState.itemsOrder[0] ? appState.itemsOrder[0].id : null;
         patchBatch += 1;
-        if (Array.isArray(msg.remove)) {
+        if (hasRemove) {
           for (const id of msg.remove) {
             appState.itemsMap.delete(id);
             itemSeenBatch.delete(id);
           }
         }
-        if (Array.isArray(msg.upsert)) {
+        if (hasUpsert) {
           for (const raw of msg.upsert) {
             const it = normalizeItem(raw);
             appState.itemsMap.set(it.id, it);
             if (!itemSeenBatch.has(it.id)) itemSeenBatch.set(it.id, patchBatch);
           }
         }
-        if ((msg.remove && msg.remove.length) || (msg.upsert && msg.upsert.length)) {
+        if (hasRemove || hasUpsert) {
           rebuildSortedItems();
         }
         const nextFirst = appState.itemsOrder[0] ? appState.itemsOrder[0].id : null;
@@ -4695,7 +5526,20 @@
         });
         syncEditingState();
 
-        scheduleChatRender({ preservePrepend: prepended });
+        const nextLook = checkLook && appState.look ? `${appState.look.shape}/${appState.look.face}/${appState.look.color}` : "";
+        const transcriptDirty = hasRemove || hasUpsert ||
+          appState.hasOlder !== prevHasOlder ||
+          appState.loading !== prevLoading ||
+          appState.error !== prevError ||
+          appState.working !== prevWorking ||
+          (checkQuestion && JSON.stringify(appState.question) !== prevQuestion) ||
+          (checkProgress && JSON.stringify(appState.progress) !== prevProgress) ||
+          (checkLook && nextLook !== prevLook) ||
+          (checkMembers && membersKey() !== prevMembers) ||
+          (checkArtifacts && JSON.stringify(appState.artifacts) !== prevArtifacts);
+        if (transcriptDirty) {
+          scheduleChatRender({ preservePrepend: prepended });
+        }
         break;
       }
 
@@ -4717,7 +5561,12 @@
         hideContextMenu();
         syncNativeSelectionState(false);
         lastValidSelectionText = "";
-        if (changed) resetEditingState();
+        if (changed) {
+          const prevLive = blockNodes.get("live");
+          if (prevLive) liveArea.cleanup(prevLive.el);
+          if (window.Bloub && window.Bloub.reset) window.Bloub.reset();
+          resetEditingState();
+        }
         const folderList = Array.isArray(msg.folderItems) && msg.folderItems.length
           ? msg.folderItems
           : (Array.isArray(msg.folders) ? msg.folders : []);
@@ -4728,6 +5577,7 @@
           model: msg.model || null,
           models: Array.isArray(msg.models) ? msg.models : [],
           engines: Array.isArray(msg.engines) ? msg.engines : [],
+          machine: typeof msg.machine === "string" ? msg.machine : "",
           active: Array.isArray(msg.active) ? msg.active : [],
           sending: Boolean(msg.sending),
           error: msg.error || null,
@@ -4743,6 +5593,7 @@
           target: null,
           homeMode: appState.home.mode,
           engines: appState.home.engines,
+          machine: appState.home.machine,
           folders: appState.home.folders,
           selectedFolder: appState.home.selectedFolder,
           error: appState.home.error,
@@ -4753,6 +5604,10 @@
 
       case "appendAttachments":
         composer.appendAttachments(msg.attachments || []);
+        break;
+
+      case "voice":
+        composer.handleVoiceEvent(msg);
         break;
 
       case "command":
@@ -4766,11 +5621,16 @@
 
   window.SwarmChat = {
     receive,
+    trackpad,
     // For board.js (the Board pane), which draws members and messages the way the transcript does.
     kit: {
-      esc, sym, metroColor, postToSwift, memberChipHtml, leadingMentions, boardWho, firstLine, plainMarkdown,
+      esc, sym, postToSwift, memberChipHtml, agentTextHtml, leadingMentions, boardWho, firstLine, plainMarkdown,
       mediaUrl: resolveMediaUrl,
-      setMembers: (members) => { appState.members = Array.isArray(members) ? members : []; window.Bloub.setMembers(appState.members); },
+      setMembers: (members) => {
+        appState.members = Array.isArray(members) ? members : [];
+        window.SwarmMarkdown.contextKey = membersKey();
+        window.Bloub.setMembers(appState.members);
+      },
     },
     setArtifact: (msg) => receive(Object.assign({ type: "setArtifact" }, msg)),
     setTheme: (theme) => receive({ type: "setTheme", theme }),
@@ -4789,6 +5649,7 @@
       embedCount: liveEmbeds.size,
       pendingCount: lastPendingCount,
       attachments: composer.getAttachments().length,
+      voice: composer.getVoiceState(),
       kbOpen: lastKbOpen,
       kbOffset: lastKbOffset,
     }),

@@ -215,15 +215,59 @@
     return joined.length > 4000 ? joined.slice(0, 4000) : joined;
   }
 
-  // Reply puts "> " lines in the draft with the caret on the line under them, as in mail. Markdown
-  // would read a line typed right under a quote as part of it, so a blank line goes in between on send.
+  // Reply puts "> " lines in the draft with the caret on the line under them, as in mail. The message
+  // is sent exactly as typed: no blank line is added after the quote.
   function quoteLines(raw) {
     const clean = normalizeQuoteText(raw);
     return clean ? clean.split("\n").map((line) => (line.length ? `> ${line}` : ">")).join("\n") : "";
   }
-  function closeQuotes(text) {
-    return text.replace(/^(>.*)\n(?=[^>\n])/gm, "$1\n\n");
+
+  // "Send Audio as Attachment": the agent gets the original recordings with the message, after the
+  // transcript, in a block the transcript view strips (app.js stripVoiceRecording).
+  function appendVoiceRecordings(text, paths) {
+    if (!paths.length) return text;
+    const block = "<voice-recording>\n" +
+      "The message above is a voice transcript and may contain recognition errors. Original recording:\n" +
+      paths.join("\n") + "\n" +
+      "If any part of the transcript is unclear or doesn't make sense, read the audio to check. Don't mention the audio or the transcript in your reply.\n" +
+      "</voice-recording>";
+    return text ? `${text}\n\n${block}` : block;
   }
+
+  function joinDraftAndVoice(pre, voice) {
+    const p = String(pre || "");
+    const v = String(voice || "").trim();
+    if (!v) return p;
+    if (!p) return v;
+    if (/\s$/.test(p)) return p + v;
+    const cjkTail = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]$/.test(p);
+    const cjkHead = /^[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(v);
+    return (cjkTail || cjkHead) ? (p + v) : `${p} ${v}`;
+  }
+
+  function splitVoicePreview(text, utterances) {
+    const raw = String(text || "");
+    if (!raw) return { confirmed: "", pending: "" };
+    if (Array.isArray(utterances) && utterances.length) {
+      let confirmed = "";
+      let pending = "";
+      for (const u of utterances) {
+        if (!u || typeof u.text !== "string") continue;
+        if (u.definite) confirmed += u.text;
+        else pending += u.text;
+      }
+      if (confirmed || pending) return { confirmed, pending };
+    }
+    const match = raw.match(/^([\s\S]*[。！？.!?\n])\s*([^\n]*)$/);
+    if (match) return { confirmed: match[1] + (match[2] ? " " : ""), pending: match[2] };
+    return { confirmed: "", pending: raw };
+  }
+
+  const VOICE_WAVE_BARS = 24;
+  const VOICE_WAVE_WEIGHTS = Array.from({ length: VOICE_WAVE_BARS }, (_, i) => {
+    const norm = (i - (VOICE_WAVE_BARS - 1) / 2) / ((VOICE_WAVE_BARS - 1) / 2);
+    return 0.42 + 0.58 * Math.cos(norm * Math.PI * 0.48);
+  });
 
   function createComposer(opts) {
     const dock = opts.dock;
@@ -256,8 +300,9 @@
       homeMode: "chat",
       folders: [],
       selectedFolder: null,
-      // The new chat's engines ([{mode, name, models, model}]).
+      // The new chat's engines ([{mode, name, models, model}]) and the main machine's name.
       engines: [],
+      machine: "",
       // A chat's engine and folder, shown in the toolbar.
       engine: "",
       folderLabel: "",
@@ -265,7 +310,7 @@
       error: null,
     };
 
-    // The browser's floating picker: null, or { kind: "model" | "location", page: "root" | <mode> }.
+    // The browser's floating picker: null, or { kind: "model" | "location", page: "root" | <mode> | <device> }.
     let picker = null;
     let pickerDir = 0; // 1 pushing a page, -1 going back: the page slides in from that side
     let inputFocused = false;
@@ -280,13 +325,24 @@
     let dragDepth = 0;
 
     // The / and @ menus. Commands and skills come from agy itself (the runner relays its
-    // available_commands_update), files and folders from the conversation's folder.
+    // available_commands_update); agents are every agent on the board, ranked by the app (`Mentions.swift`).
     let complete = null; // { kind: "slash" | "mention", node, start, query, items, index }
     let completeSeq = 0;
-    let completeTimer = null;
     let completeDismissed = null; // "kind:start:node" of a menu closed with Escape
     let commandCache = { key: null, at: 0, list: [] };
-    let mentions = []; // [{ label: "@src/a.py", abs: "/Users/.../src/a.py" }] picked into the draft
+    let voiceRecordings = []; // WAV paths of the voice inputs in this draft (Send Audio as Attachment)
+    let voiceDrafts = []; // recordings kept on the device without text yet: [{id, seconds, state}]
+    let mentions = []; // [{ tag: "@滑动引用", id: "swipe-quote" }] agents picked into the draft
+
+    // Voice input: tap the mic to record, then tap send (stop and send) or cancel.
+    const voice = {
+      phase: "idle", // "idle" | "recording" | "finalizing"
+      finishMode: "send", // "send" | "stop"
+      preDraft: "",
+      text: "",
+      utterances: [],
+      levels: new Array(VOICE_WAVE_BARS).fill(0.08),
+    };
 
     // Persistent input node so typing / IME composition is never interrupted
     let inputEl = null;
@@ -376,24 +432,81 @@
       }
     }
 
+    // Fast, zero-layout DOM text walker for contenteditable="plaintext-only": avoids reading
+    // innerText, which forces a synchronous style+layout flush on every keystroke.
+    function readInputText(el) {
+      if (!el) return "";
+      const kids = el.childNodes;
+      const len = kids.length;
+      if (len === 0) return "";
+      if (len === 1) {
+        const first = kids[0];
+        if (first.nodeType === 3) return first.data;
+        if (first.nodeName === "BR") return "";
+      }
+      let out = "";
+      let lineStart = true;
+      function walk(node, isRoot) {
+        const children = node.childNodes;
+        for (let i = 0; i < children.length; i += 1) {
+          const child = children[i];
+          if (child.nodeType === 3) {
+            if (child.data) {
+              out += child.data;
+              lineStart = child.data.endsWith("\n");
+            }
+          } else if (child.nodeType === 1) {
+            const tag = child.nodeName;
+            if (tag === "BR") {
+              if (!isRoot && children.length === 1) continue;
+              if (isRoot && i === children.length - 1 && (lineStart || i === 0)) continue;
+              out += "\n";
+              lineStart = true;
+            } else if (tag === "DIV" || tag === "P" || tag === "LI") {
+              if (!lineStart) {
+                out += "\n";
+                lineStart = true;
+              }
+              const beforeLen = out.length;
+              walk(child, false);
+              if (i < children.length - 1 && (out.length === beforeLen || !lineStart)) {
+                out += "\n";
+                lineStart = true;
+              }
+            } else {
+              walk(child, false);
+            }
+          }
+        }
+      }
+      walk(el, true);
+      return out;
+    }
+
     function getText() {
       if (!inputEl) return "";
-      let t = inputEl.innerText || inputEl.textContent || "";
+      let t = readInputText(inputEl);
       // WebKit leaves a single trailing newline in empty contenteditable
       if (t === "\n") t = "";
       // The zero-width space after a quote holds the empty line the caret sits on (insertQuote).
       return t.replace(/\r\n?/g, "\n").replace(/\u200b/g, "");
     }
 
+    // The dock's height follows the text in the same task: a transcript that fills the field right
+    // after the voice bar went away would otherwise leave --dock-height at the shorter panel until the
+    // next frame (it hung below the window's foot in between).
     function setText(value) {
       if (!inputEl) return;
       inputEl.textContent = value || "";
       syncActionButton();
+      syncHeight(true);
     }
 
     function focus() {
       if (!inputEl) return;
-      inputEl.focus();
+      // The composer is fixed and always in view: nothing to scroll to. (WebKit's own reveal scroll
+      // ignores this; viewport.js keeps the composer in place through it with --vv-top.)
+      inputEl.focus({ preventScroll: true });
       const sel = window.getSelection();
       if (sel) {
         const range = document.createRange();
@@ -405,7 +518,8 @@
     }
 
     function canSendNow() {
-      return getText().trim().length > 0 || attachments.length > 0;
+      if (attachments.length > 0) return true;
+      return getText().trim().length > 0;
     }
 
     function showError(msg, autoClearMs = 0) {
@@ -456,6 +570,7 @@
       draftTimer = null;
       lastWasKill = false;
       state.sending = false;
+      voiceRecordings = [];
       setText("");
       attachments = [];
       errorText = null;
@@ -470,7 +585,9 @@
       if (!rawText && attachments.length === 0) return;
       closeComplete();
       mentions = [];
-      const text = closeQuotes(rawText);
+      const text = appendVoiceRecordings(
+        rawText, voiceRecordings);
+      voiceRecordings = [];
       const payloadAtts = attachments.map((a) => {
         const out = { name: a.name, mime: a.mime };
         if (a.id) out.id = a.id;
@@ -580,31 +697,46 @@
       }).join("");
     }
 
+    let lastActionBtn = null;
+    let lastActionKey = "";
     function syncActionButton() {
+      const voiceBtn = dock.querySelector(".voice-btn");
+      const voiceDisabled = Boolean(state.sending);
+      if (voiceBtn && voiceBtn.disabled !== voiceDisabled) voiceBtn.disabled = voiceDisabled;
       const btn = dock.querySelector(".send-btn");
       if (!btn) return;
+      let kind, cls, disabled, label, html;
       if (state.sending) {
-        btn.className = "send-btn ready";
-        btn.disabled = true;
-        btn.dataset.kind = "sending";
-        btn.setAttribute("aria-label", "Sending");
-        btn.innerHTML = `<span class="spinner sm"></span>`;
-        return;
-      }
-      const ready = canSendNow();
-      if (state.screen === "chat" && state.working && !ready) {
-        btn.className = "send-btn stop";
-        btn.disabled = Boolean(state.stopping);
-        btn.dataset.kind = "stop";
-        btn.setAttribute("aria-label", state.stopping ? "Stopping" : "Stop");
-        btn.innerHTML = state.stopping ? `<span class="spinner sm"></span>` : sfIcon("stop.fill", 13);
+        kind = "sending";
+        cls = "send-btn ready";
+        disabled = true;
+        label = "Sending";
+        html = `<span class="spinner sm"></span>`;
       } else {
-        btn.className = `send-btn${ready ? " ready" : ""}`;
-        btn.disabled = !ready;
-        btn.dataset.kind = "send";
-        btn.setAttribute("aria-label", "Send");
-        btn.innerHTML = sfIcon("paperplane.fill", 22);
+        const ready = canSendNow();
+        if (state.screen === "chat" && state.working && !ready) {
+          kind = "stop";
+          cls = "send-btn stop";
+          disabled = Boolean(state.stopping);
+          label = state.stopping ? "Stopping" : "Stop";
+          html = state.stopping ? `<span class="spinner sm"></span>` : sfIcon("stop.fill", 13);
+        } else {
+          kind = "send";
+          cls = `send-btn${ready ? " ready" : ""}`;
+          disabled = !ready;
+          label = "Send";
+          html = sfIcon("paperplane.fill", 22);
+        }
       }
+      const key = `${kind}|${cls}|${disabled ? 1 : 0}|${label}`;
+      if (btn === lastActionBtn && key === lastActionKey) return;
+      lastActionBtn = btn;
+      lastActionKey = key;
+      btn.className = cls;
+      btn.disabled = disabled;
+      btn.dataset.kind = kind;
+      btn.setAttribute("aria-label", label);
+      btn.innerHTML = html;
     }
 
     function positionMenu(menu) {
@@ -665,7 +797,7 @@
     }
 
     // In the app the model and location pickers are the system's menu, like +: engine, then effort
-    // and model; the folder.
+    // and model; device, then folder.
     function nativePickerItems(kind) {
       const modelRows = (models, selected, mode) => {
         const families = groupModels(models);
@@ -701,13 +833,21 @@
           };
         });
       }
+      const here = selectedLocation();
       const folderRow = (f) => ({
         id: JSON.stringify(["folder", f.path]),
         title: f.name,
         icon: f.home ? "house" : "folder",
         checked: (state.selectedFolder || "") === f.path,
       });
-      return locations().map(folderRow);
+      const devs = devices();
+      if (devs.length === 1) return devs[0].folders.map(folderRow);
+      return devs.map((d) => ({
+        title: d.name,
+        subtitle: d.name === here.device.name ? here.folder.name : undefined,
+        icon: d.main ? "laptopcomputer" : "cloud",
+        children: d.folders.map(folderRow),
+      }));
     }
 
     function openNativePicker(kind) {
@@ -780,19 +920,37 @@
 
     const isPhone = () => document.documentElement.dataset.phone === "1";
 
-    // Where a new chat runs: the home folder, then the runner's recent folders.
-    function locations() {
-      const list = [{ path: "", name: "Home", home: true }];
+    // Folders as devices: the main machine's folders have plain paths, another machine's are
+    // "<machine>:<path>" (its home "<machine>:~"), named "<name> (<machine>)" by swarmd.
+    function devices() {
+      const main = state.machine || "This Mac";
+      const list = [{ name: main, main: true, folders: [{ path: "", name: "Home", home: true }] }];
+      const byName = new Map([[main, list[0]]]);
       for (const raw of state.folders || []) {
         const f = typeof raw === "string" ? { path: raw, name: folderBasename(raw) } : raw;
-        list.push({ path: f.path || "", name: String(f.name || folderBasename(f.path || "")) });
+        const path = f.path || "";
+        const m = /^([^/~:][^:]*):(.*)$/.exec(path);
+        const machine = m ? m[1] : main;
+        let d = byName.get(machine);
+        if (!d) {
+          d = { name: machine, main: false, folders: [] };
+          byName.set(machine, d);
+          list.push(d);
+        }
+        if (m && m[2] === "~") d.folders.unshift({ path, name: "Home", home: true });
+        else d.folders.push({ path, name: String(f.name || folderBasename(path)).replace(` (${machine})`, "") });
       }
       return list;
     }
 
     function selectedLocation() {
-      const all = locations();
-      return all.find((x) => x.path === (state.selectedFolder || "")) || all[0];
+      const sel = state.selectedFolder || "";
+      for (const d of devices()) {
+        const f = d.folders.find((x) => x.path === sel);
+        if (f) return { device: d, folder: f };
+      }
+      const d = devices()[0];
+      return { device: d, folder: d.folders[0] };
     }
 
     // The toolbar names a model without its maker and generation: "Gemini 4 Neon" is "Neon",
@@ -813,16 +971,6 @@
 
     const chipMain = (icon, label) => `${icon}<span class="chip-label">${esc(label)}</span>`;
 
-    // The model's effort is the first thing to go when the toolbar cannot show both names whole.
-    // Runs whenever the chips or the panel's size change (the panel's width is a transition).
-    function fitChips() {
-      const sub = dock.querySelector("[data-slot='model-chip'] .chip-sub");
-      if (!sub) return;
-      sub.hidden = false;
-      const cut = Array.from(dock.querySelectorAll(".tool-chip:not([hidden]) .chip-label")).some((l) => l.scrollWidth > l.clientWidth + 1);
-      if (cut) sub.hidden = true;
-    }
-
     function renderChips() {
       const modelChip = dock.querySelector("[data-slot='model-chip']");
       const locChip = dock.querySelector("[data-slot='location-chip']");
@@ -830,25 +978,23 @@
       const hasModels = state.models && state.models.length > 0;
       modelChip.hidden = !hasModels;
       if (hasModels) {
-        const choice = currentChoice();
-        const effort = choice.variant.effort ? effortLabel(choice.variant.effort) : "";
+        // The model's name only: its effort is in the menu (the user, 2026-11-30).
         modelChip.classList.toggle("on", Boolean(picker && picker.kind === "model"));
-        setHTML(modelChip, chipMain(engineIcon(currentEngineMode()), shortFamily(choice.family.name)) +
-          (effort ? `<span class="chip-sub">${esc(effort)}</span>` : ""));
+        setHTML(modelChip, chipMain(engineIcon(currentEngineMode()), shortFamily(currentChoice().family.name)));
       }
       if (state.screen === "home") {
         const loc = selectedLocation();
         locChip.hidden = false;
         locChip.disabled = false;
         locChip.classList.toggle("on", Boolean(picker && picker.kind === "location"));
-        setHTML(locChip, chipMain(sfIcon("laptopcomputer", 16), loc.name));
+        setHTML(locChip, chipMain(sfIcon(loc.device.main ? "laptopcomputer" : "cloud", 16),
+          loc.folder.home && !loc.device.main ? loc.device.name : loc.folder.name));
       } else {
         locChip.hidden = !state.folderLabel;
         locChip.disabled = true;
         locChip.classList.remove("on");
         if (state.folderLabel) setHTML(locChip, chipMain(sfIcon("folder", 16), state.folderLabel));
       }
-      fitChips();
     }
 
     function pickerRow({ attrs = "", icon = "", title, value = "", checked = false, nav = false }) {
@@ -919,13 +1065,26 @@
         const selected = e.mode === state.homeMode ? state.model : null;
         return { title: e.name, back: true, body: modelPage(e.models, selected, e.mode) };
       }
-      const rows = locations().map((f) => pickerRow({
+      const devs = devices();
+      const here = selectedLocation();
+      if (picker.page === "root") {
+        const rows = devs.map((d) => pickerRow({
+          attrs: `data-picker-page="${esc(d.name)}"`,
+          icon: sfIcon(d.main ? "laptopcomputer" : "cloud", 17),
+          title: d.name,
+          value: d.name === here.device.name ? here.folder.name : "",
+          nav: true,
+        })).join("");
+        return { title: "Location", back: false, body: `<div class="picker-group">${rows}</div>` };
+      }
+      const d = devs.find((x) => x.name === picker.page) || devs[0];
+      const rows = d.folders.map((f) => pickerRow({
         attrs: `data-pick-folder="${esc(f.path)}"`,
         icon: sfIcon(f.home ? "house" : "folder", 16),
         title: f.name,
         checked: (state.selectedFolder || "") === f.path,
       })).join("");
-      return { title: "Location", back: false, body: `<div class="picker-group">${rows}</div>` };
+      return { title: d.name, back: true, body: `<div class="picker-group">${rows}</div>` };
     }
 
     // A plain browser has no system menu: the same two levels float above the chip as a glass menu,
@@ -956,6 +1115,11 @@
       if (nativeMenus) return openNativePicker(kind);
       if (picker && picker.kind === kind) return closePicker();
       picker = { kind, page: "root" };
+      if (kind === "location") {
+        // Straight to the folders when there is only one device.
+        const devs = devices();
+        if (devs.length === 1) picker.page = devs[0].name;
+      }
       if (kind === "model" && state.screen === "home" && enginesList().length === 1) picker.page = enginesList()[0].mode;
       renderChips();
       renderPicker();
@@ -1006,16 +1170,37 @@
     // the keyboard down and fold the panel under the menu.
     dock.addEventListener("mousedown", (e) => { if (e.target.closest(".tool-chip, .plus-btn")) e.preventDefault(); });
 
+    // The other members of this swarm as the draft names them: "@<name the app shows>", which goes
+    // out as "@<id>" (the user knows the names, not the ids). Longest first, so one name that starts
+    // another never takes its place.
+    function memberTags() {
+      return (state.members || [])
+        .filter((m) => m.name && m.conversation && m.conversation !== state.sessionId)
+        .map((m) => ({ tag: `@${m.label || m.name}`, id: m.name }))
+        .sort((a, b) => b.tag.length - a.tag.length);
+    }
+    const tagEnds = (text, at) => at === text.length || /[\s,，.。:：;；!?！？)）]/.test(text[at]);
+    function memberTagAt(text, i, tags) {
+      if (text[i] !== "@" || (i > 0 && !/\s/.test(text[i - 1]))) return null;
+      return (tags || memberTags()).find((t) => text.startsWith(t.tag, i) && tagEnds(text, i + t.tag.length)) || null;
+    }
+    // The draft without its leading "@name " (a member's name, or any @word).
+    function withoutLeadingTag(text) {
+      const t = memberTagAt(text, 0);
+      if (t && /\s/.test(text[t.tag.length] || "")) return text.slice(t.tag.length + 1);
+      return text.replace(/^@\S+\s/, "");
+    }
+
     // A member to send to is written into the draft as "@name ", not shown as a chip.
     function applyTarget(t) {
       const key = t && t.name ? `${t.id || ""}:${t.name}` : "";
       if (key === lastTargetKey) return;
       lastTargetKey = key;
       if (!key || !inputEl) return;
-      const tag = `@${t.name} `;
+      const tag = `@${t.label || t.name} `;
       const text = getText().replace(/\u200b/g, "");
       if (!text.startsWith(tag)) {
-        setText(tag + text.replace(/^@\S+\s/, ""));
+        setText(tag + withoutLeadingTag(text));
         scheduleDraftSync();
       }
     }
@@ -1034,7 +1219,7 @@
       renderPicker();
 
       if (inputEl) {
-        const ph = state.screen === "home" ? "Ask anything" : (state.placeholder || "Reply");
+        const ph = "Ask anything";
         if (inputEl.getAttribute("data-placeholder") !== ph) {
           inputEl.setAttribute("data-placeholder", ph);
           // WebKit can keep drawing the old attr() text in ::before after the attribute changes
@@ -1067,7 +1252,7 @@
       if (!ctx) return null;
       const local = ctx.node.data.slice(0, ctx.offset);
       // A slash command only as the message's first word, as in agy (after an "@member " tag).
-      const slash = /^(?:@\S+\s+)?\/([^\s/]*)$/.exec(ctx.before);
+      const slash = /^\/([^\s/]*)$/.exec(withoutLeadingTag(ctx.before).replace(/^\s+/, ""));
       if (slash) {
         return { kind: "slash", node: ctx.node, start: ctx.offset - slash[1].length - 1, end: ctx.offset, query: slash[1] };
       }
@@ -1084,7 +1269,7 @@
     }
 
     function updateComplete() {
-      if (!inputEl || state.readOnly || state.screen === "none") return closeComplete();
+      if (!inputEl || state.readOnly || state.screen === "none" || voice.phase !== "idle") return closeComplete();
       const tok = findToken();
       if (!tok) {
         completeDismissed = null;
@@ -1096,7 +1281,6 @@
       const prevIndex = complete && complete.kind === tok.kind && complete.query === tok.query ? complete.index : 0;
       complete = Object.assign({}, complete && complete.kind === tok.kind ? { items: complete.items } : { items: [] }, tok, { index: prevIndex });
       const seq = ++completeSeq;
-      if (completeTimer) clearTimeout(completeTimer);
       if (tok.kind === "slash") {
         loadCommands().then((list) => {
           if (seq !== completeSeq || !complete) return;
@@ -1106,24 +1290,16 @@
         });
         return;
       }
-      // Members of this swarm first, then files.
-      const q = tok.query.toLowerCase();
-      const members = state.screen === "chat" ? (state.members || [])
-        .filter((m) => m.conversation && m.conversation !== state.sessionId && m.name.toLowerCase().startsWith(q))
-        .map((m) => ({ kind: "member", name: m.name, shape: m.shape, face: m.face, color: m.color })) : [];
-      complete.items = members.concat((complete.items || []).filter((it) => it.kind !== "member"));
-      renderComplete();
-      completeTimer = setTimeout(() => {
-        const scope = completeScope();
-        fetchJSON(`/v1/complete/mentions?${scope}${scope ? "&" : ""}q=${encodeURIComponent(tok.query)}`)
-          .then((res) => {
-            if (seq !== completeSeq || !complete) return;
-            complete.items = members.concat(((res && res.items) || []).map((it) => Object.assign({ kind: "file" }, it)));
-            complete.index = Math.min(complete.index, Math.max(0, complete.items.length - 1));
-            renderComplete();
-          })
-          .catch(() => {});
-      }, tok.query ? 90 : 0);
+      // Every agent on the board, ranked by the app.
+      const session = state.screen === "chat" && state.sessionId ? state.sessionId : "";
+      fetchJSON(`/v1/complete/agents?session=${encodeURIComponent(session)}&q=${encodeURIComponent(tok.query)}`)
+        .then((res) => {
+          if (seq !== completeSeq || !complete) return;
+          complete.items = ((res && res.items) || []).map((it) => Object.assign({ kind: "agent" }, it));
+          complete.index = Math.min(complete.index, Math.max(0, complete.items.length - 1));
+          renderComplete();
+        })
+        .catch(() => {});
     }
 
     function loadCommands() {
@@ -1158,13 +1334,6 @@
       return scored.map(([, c]) => Object.assign({ kind: "command" }, c));
     }
 
-    function completeIcon(it) {
-      if (it.kind === "command") return "bolt";
-      if (it.kind === "folder") return "folder";
-      if (it.kind === "member") return "smart_toy";
-      return "draft";
-    }
-
     function renderComplete() {
       const menu = dock.querySelector("[data-slot='complete']");
       if (!menu) return;
@@ -1182,17 +1351,13 @@
         if (it.kind === "command") {
           title = `/${it.name}`;
           detail = it.description || "";
-        } else if (it.kind === "member") {
-          title = `@${it.name}`;
-          detail = "";
         } else {
-          const parts = String(it.path || "").split("/");
-          title = parts.pop() + (it.kind === "folder" ? "/" : "");
-          detail = parts.join("/");
+          title = it.label || it.name;
+          detail = it.detail || "";
         }
         return `<div class="complete-item${i === complete.index ? " active" : ""}" role="option" data-complete-idx="${i}"` +
           ` aria-selected="${i === complete.index ? "true" : "false"}">` +
-          `<span class="complete-icon">${it.kind === "member" && window.Bloub ? window.Bloub.svg({ shape: it.shape, face: it.face, color: it.color }, 20) : sym(completeIcon(it), 17)}</span>` +
+          `<span class="complete-icon">${it.kind === "agent" && window.Bloub ? window.Bloub.svg({ shape: it.shape, face: it.face, color: it.color }, 20) : sym("bolt", 17)}</span>` +
           `<span class="complete-title">${esc(title)}</span>` +
           (detail ? `<span class="complete-detail">${esc(detail)}</span>` : "") +
           `</div>`;
@@ -1204,10 +1369,6 @@
     }
 
     function closeComplete() {
-      if (completeTimer) {
-        clearTimeout(completeTimer);
-        completeTimer = null;
-      }
       completeSeq += 1;
       if (!complete) return;
       complete = null;
@@ -1252,11 +1413,11 @@
       if (!it || !tok.node || !inputEl.contains(tok.node)) return closeComplete();
       let insert;
       if (it.kind === "command") insert = `/${it.name} `;
-      else if (it.kind === "member") insert = `@${it.name} `;
       else {
-        const label = `@${it.path}${it.kind === "folder" ? "/" : ""}`;
-        mentions = mentions.filter((m) => m.label !== label).concat([{ label, abs: it.abs }]);
-        insert = `${label} `;
+        const tag = `@${it.label || it.name}`;
+        mentions = mentions.filter((m) => m.tag !== tag).concat([{ tag, id: it.name }]);
+        post({ action: "mentioned", name: it.name, session: it.session || "" });
+        insert = `${tag} `;
       }
       const node = tok.node;
       const end = Math.min(node.data.length, Math.max(tok.end, tok.start));
@@ -1278,19 +1439,20 @@
     }
 
     function expandMentions(text) {
-      // "@src/a.py" picked from the menu goes to agy as its own mention syntax, @[/abs/src/a.py].
-      if (!text || !mentions.length) return text;
-      const sorted = mentions.slice().sort((a, b) => b.label.length - a.label.length);
+      // "@<name the app shows>" of a member or of an agent picked from the menu goes out as "@<its id>",
+      // which the runner links to that agent. A hand-typed "@id" stays as it is.
+      if (!text) return text;
+      const seen = new Set();
+      const tags = memberTags().concat(mentions).filter((t) => !seen.has(t.tag) && seen.add(t.tag))
+        .sort((a, b) => b.tag.length - a.tag.length);
+      if (!tags.length) return text;
       let out = "";
       let i = 0;
       while (i < text.length) {
-        let hit = null;
-        if (text[i] === "@" && (i === 0 || /\s/.test(text[i - 1]))) {
-          hit = sorted.find((m) => text.startsWith(m.label, i) && (i + m.label.length === text.length || /\s/.test(text[i + m.label.length])));
-        }
+        const hit = memberTagAt(text, i, tags);
         if (hit) {
-          out += `@[${hit.abs}]`;
-          i += hit.label.length;
+          out += `@${hit.id}`;
+          i += hit.tag.length;
         } else {
           out += text[i];
           i += 1;
@@ -1303,32 +1465,34 @@
       if (state.screen === "none") {
         dock.hidden = true;
         observeComposerBody();
-        syncMask();
         return;
       }
       dock.hidden = false;
 
       if (state.readOnly) {
         inputEl = null;
+        lastActionBtn = null;
+        lastActionKey = "";
         slot.innerHTML = `<div class="composer-inner"><div class="readonly-pill glass">${esc(state.readOnlyText || "Read only: from the Antigravity app")}</div></div>`;
         observeComposerBody();
-        syncMask();
         return;
       }
 
       if (inputEl && slot.contains(inputEl)) {
         renderMenusAndChrome();
         observeComposerBody();
-        syncMask();
         return;
       }
 
+      const waveBarsHtml = Array.from({ length: VOICE_WAVE_BARS }, () => `<span class="voice-wave-bar"></span>`).join("");
       slot.innerHTML = `
         <div class="composer-inner">
           <div class="composer-error" hidden></div>
+          <div class="composer-voice-drafts" hidden></div>
           <div class="composer-row">
             <div class="composer-box glass">
               <div class="att-strip" hidden></div>
+              <div class="composer-voice-preview" hidden></div>
               <div class="menu-anchor plus-anchor">
                 <button class="plus-btn" type="button" data-menu-toggle="plus" aria-label="Add photos or files">${sfIcon("plus", 20)}</button>
                 <div class="pop-menu" data-menu="plus" hidden>
@@ -1337,11 +1501,20 @@
                 </div>
               </div>
               <div class="composer-bar">
-                <div class="composer-input" contenteditable="plaintext-only" role="textbox" aria-multiline="true" spellcheck="false" autocorrect="off" data-placeholder="Reply"></div>
+                <div class="composer-input" contenteditable="plaintext-only" role="textbox" aria-multiline="true" spellcheck="false" autocorrect="off" data-placeholder="Ask anything"></div>
+                <button class="voice-btn" type="button" aria-label="Voice input">${sfIcon("mic", 17)}</button>
                 <button class="send-btn" type="button" data-kind="send" aria-label="Send" disabled>${sfIcon("paperplane.fill", 22)}</button>
               </div>
               <button class="tool-chip" type="button" data-picker="model" data-slot="model-chip" hidden></button>
               <button class="tool-chip" type="button" data-picker="location" data-slot="location-chip" hidden></button>
+              <div class="composer-voice-bar" hidden>
+                <button class="voice-slot voice-cancel" type="button" data-voice-action="cancel" aria-label="Cancel voice input">${sfIcon("xmark", 15)}</button>
+                <div class="voice-center">
+                  <div class="voice-wave" aria-hidden="true">${waveBarsHtml}</div>
+                </div>
+                <button class="voice-slot voice-stop" type="button" data-voice-action="stop" aria-label="Stop recording">${sfIcon("stop.fill", 13)}</button>
+                <button class="voice-slot voice-send" type="button" data-voice-action="send" aria-label="Stop and send">${sfIcon("paperplane.fill", 22)}</button>
+              </div>
             </div>
             <div class="complete-menu" data-slot="complete" role="listbox" hidden></div>
             <div class="picker-pop glass" data-slot="picker-pop" hidden></div>
@@ -1349,11 +1522,14 @@
         </div>`;
 
       inputEl = slot.querySelector(".composer-input");
+      lastActionBtn = null;
+      lastActionKey = "";
       bindInputEvents();
       renderAttachments();
       renderMenusAndChrome();
+      renderVoiceUI();
+      renderVoiceDrafts();
       observeComposerBody();
-      syncMask();
     }
 
     function bindInputEvents() {
@@ -1366,7 +1542,8 @@
       });
 
       inputEl.addEventListener("input", () => {
-        if (!composing && inputEl.innerHTML === "<br>") inputEl.innerHTML = "";
+        if (!composing && inputEl.childNodes.length === 1 && inputEl.firstChild.nodeName === "BR") inputEl.textContent = "";
+        if (!composing && voiceRecordings.length && !inputEl.textContent.trim()) voiceRecordings = [];
         if (errorText) showError(null);
         syncActionButton();
         scheduleDraftSync();
@@ -1400,6 +1577,8 @@
         // WebKit can deliver the Return or Escape that commits/cancels a candidate after compositionend.
         if (e.isComposing || composing || e.keyCode === 229 || e.which === 229) return;
         if ((e.key === "Enter" || e.key === "Escape") && performance.now() - compositionEndedAt < 80) return;
+        if (voice.phase !== "idle") return;
+
         const modOnly = e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta";
         const keyChar = (e.code && /^Key[A-Z]$/.test(e.code)) ? e.code.slice(3).toLowerCase() : String(e.key || "").toLowerCase();
         const isCtrlK = e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && keyChar === "k";
@@ -1573,6 +1752,33 @@
         return;
       }
 
+      const voiceBtn = e.target.closest(".voice-btn");
+      if (voiceBtn && !voiceBtn.disabled) {
+        if (e.button === 0 && !e.ctrlKey) startVoiceClick();
+        return;
+      }
+
+      const voiceAction = e.target.closest("[data-voice-action]");
+      if (voiceAction && !voiceAction.disabled) {
+        // Stop raises no on-screen keyboard; with a keyboard attached the cursor goes back to the field.
+        voice.editAfter = voiceAction.dataset.voiceAction === "stop" && hasHardwareKeyboard();
+        finishVoiceClick(voiceAction.dataset.voiceAction);
+        return;
+      }
+      // A tap on the field while recording stops it and goes on to edit the text.
+      if (voice.phase === "recording" && e.target.closest(".composer-voice-preview")) {
+        voice.editAfter = true;
+        finishVoiceClick("stop");
+        return;
+      }
+
+      const draftAction = e.target.closest("[data-voice-draft]");
+      if (draftAction) {
+        const row = draftAction.closest(".voice-draft");
+        if (row) post({ action: "voiceDraft", id: row.dataset.id, op: draftAction.dataset.voiceDraft });
+        return;
+      }
+
       const sendBtn = e.target.closest(".send-btn");
       if (sendBtn && !sendBtn.disabled) {
         if (sendBtn.dataset.kind === "stop") {
@@ -1697,6 +1903,295 @@
       }
     }
 
+    // ---- Voice input: tap mic to record, tap send or cancel ----
+
+    function renderVoiceWave() {
+      const waveEl = slot.querySelector(".voice-wave");
+      if (!waveEl) return;
+      const bars = waveEl.children;
+      const isFinalizing = voice.phase === "finalizing";
+      for (let i = 0; i < bars.length && i < voice.levels.length; i += 1) {
+        const raw = isFinalizing ? 0.14 : voice.levels[i];
+        const weighted = Math.max(0.14, Math.min(1, 0.14 + raw * 0.86 * VOICE_WAVE_WEIGHTS[i]));
+        bars[i].style.transform = `scaleY(${weighted.toFixed(3)})`;
+      }
+    }
+
+    function renderVoicePreview() {
+      const previewEl = slot.querySelector(".composer-voice-preview");
+      if (!previewEl) return;
+      if (voice.phase === "idle") {
+        previewEl.hidden = true;
+        setHTML(previewEl, "");
+        return;
+      }
+      // Shown from the first moment, empty: it is the field while recording, with the field's background.
+      previewEl.hidden = false;
+      const hasPre = voice.preDraft.trim().length > 0;
+      const { confirmed, pending } = splitVoicePreview(voice.text, voice.utterances);
+      let confirmedFull = "";
+      let pendingFull = "";
+      if (voice.phase === "finalizing") {
+        confirmedFull = joinDraftAndVoice(voice.preDraft, voice.text);
+      } else if (confirmed) {
+        const trailingSpace = /\s+$/.exec(confirmed)?.[0] || "";
+        confirmedFull = joinDraftAndVoice(voice.preDraft, confirmed) + (pending ? trailingSpace : "");
+        pendingFull = pending;
+      } else {
+        confirmedFull = voice.preDraft;
+        if (pending) {
+          const joined = joinDraftAndVoice(voice.preDraft, pending);
+          pendingFull = voice.preDraft ? joined.slice(voice.preDraft.length) : joined;
+        }
+      }
+      const html = (confirmedFull ? `<span class="voice-confirmed">${esc(confirmedFull)}</span>` : "") +
+        (pendingFull ? `<span class="voice-pending">${esc(pendingFull)}</span>` : "");
+      setHTML(previewEl, html);
+      previewEl.scrollTop = previewEl.scrollHeight;
+    }
+
+    function renderVoiceUI() {
+      const row = slot.querySelector(".composer-row");
+      const box = slot.querySelector(".composer-box");
+      const bar = slot.querySelector(".composer-bar");
+      const voiceBar = slot.querySelector(".composer-voice-bar");
+      if (!row || !box || !bar || !voiceBar) return;
+
+      const active = voice.phase !== "idle";
+      const finalizing = voice.phase === "finalizing";
+      row.classList.toggle("is-voice", active);
+      box.classList.toggle("voice-active", active);
+      if (active) box.dataset.voicePhase = voice.phase;
+      else delete box.dataset.voicePhase;
+      bar.setAttribute("aria-hidden", active ? "true" : "false");
+      voiceBar.hidden = !active;
+
+      const cancelBtn = voiceBar.querySelector(".voice-cancel");
+      const sendBtn = voiceBar.querySelector(".voice-send");
+      const stopBtn = voiceBar.querySelector(".voice-stop");
+      const spinning = (mode) => finalizing && voice.finishMode === mode;
+      if (cancelBtn) cancelBtn.disabled = finalizing;
+      if (stopBtn) {
+        stopBtn.disabled = finalizing;
+        setHTML(stopBtn, spinning("stop") ? `<span class="spinner sm"></span>` : sfIcon("stop.fill", 13));
+      }
+      if (sendBtn) {
+        sendBtn.disabled = finalizing;
+        setHTML(sendBtn, spinning("send") ? `<span class="spinner sm"></span>` : sfIcon("paperplane.fill", 22));
+      }
+
+      renderVoicePreview();
+      renderVoiceWave();
+      syncHeight(true);
+    }
+
+    function exitVoiceToIdle(restorePreDraft) {
+      const restored = voice.preDraft;
+      voice.phase = "idle";
+      voice.finishMode = "send";
+      voice.text = "";
+      voice.utterances = [];
+      voice.levels = new Array(VOICE_WAVE_BARS).fill(0.08);
+      if (restorePreDraft) {
+        setText(restored);
+      }
+      renderVoiceUI();
+    }
+
+    function canVoiceStartClick() {
+      if (state.screen !== "chat" && state.screen !== "home") return false;
+      if (state.readOnly || state.sending || dock.hidden) return false;
+      if (voice.phase !== "idle") return false;
+      if (!inputEl || !slot.contains(inputEl)) return false;
+      return true;
+    }
+
+    function startVoiceClick() {
+      if (!canVoiceStartClick()) return;
+      setOpenMenu(null);
+      showError(null);
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) sel.removeAllRanges();
+      if (document.activeElement && typeof document.activeElement.blur === "function") {
+        document.activeElement.blur();
+      }
+      voice.preDraft = getText();
+      voice.text = "";
+      voice.utterances = [];
+      voice.levels = new Array(VOICE_WAVE_BARS).fill(0.06);
+      voice.phase = "recording";
+      voice.finishMode = "send";
+      renderVoiceUI();
+      post({ action: "voiceStart", sessionId: state.sessionId || undefined });
+    }
+
+    function finishVoiceClick(action) {
+      if (voice.phase !== "recording") return false;
+      if (action === "cancel") {
+        exitVoiceToIdle(true);
+        post({ action: "voiceCancel" });
+        return true;
+      }
+      if (action !== "stop" && action !== "send") return false;
+      voice.phase = "finalizing";
+      voice.finishMode = action;
+      renderVoiceUI();
+      post({ action: "voiceEnd", mode: action });
+      return true;
+    }
+
+    // Enter while no field has the cursor (a keyboard is attached) sends the draft waiting in the composer,
+    // e.g. one dictated with the cursor elsewhere. Other keys are left alone: a letter typed with no field
+    // focused skips the input method, so it cannot be handed on to the composer as Chinese.
+    function handleUnfocusedEnter() {
+      if (!inputEl || !slot.contains(inputEl) || dock.hidden || state.readOnly) return false;
+      if (voice.phase !== "idle" || openMenu || picker || complete || !hasHardwareKeyboard()) return false;
+      const a = document.activeElement;
+      if (a && a !== document.body && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(a.tagName))) return false;
+      if (!canSendNow()) return false;
+      focus();
+      submit("steer");
+      return true;
+    }
+
+    // Enter (and ⌘D) end recording from the keyboard: the text stays in the draft and the box takes the
+    // caret, so a second Enter sends it.
+    function handleVoiceEnter() {
+      if (voice.phase !== "recording") return false;
+      voice.editAfter = true;
+      return finishVoiceClick("stop");
+    }
+
+    // Recordings kept on the device that have no text yet (the stream broke, the chat closed mid-recording,
+    // a long one was cancelled): one row each above the composer while they are transcribed, or with a
+    // retry when that failed. Their text arrives later as a "final" and goes into the draft.
+    function formatVoiceSeconds(total) {
+      const s = Math.max(0, Math.round(Number(total) || 0));
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    }
+
+    function renderVoiceDrafts() {
+      const el = slot.querySelector(".composer-voice-drafts");
+      if (!el) return;
+      if (!voiceDrafts.length) {
+        el.hidden = true;
+        setHTML(el, "");
+        return;
+      }
+      el.hidden = false;
+      setHTML(el, voiceDrafts.map((d) => {
+        const busy = d.state === "transcribing";
+        const status = busy ? "Transcribing" : (d.state === "failed" ? "Not transcribed" : "");
+        return `<div class="voice-draft glass" data-id="${esc(d.id)}">
+          ${sym("graphic_eq", 18)}
+          <span class="voice-draft-label">Recording ${formatVoiceSeconds(d.seconds)}</span>
+          <span class="voice-draft-status">${busy ? `<span class="spinner sm"></span>` : ""}${status}</span>
+          ${busy ? "" : `<button class="voice-draft-btn" type="button" data-voice-draft="transcribe" aria-label="Transcribe recording">${sym("refresh", 18)}</button>`}
+          <button class="voice-draft-btn" type="button" data-voice-draft="discard" aria-label="Discard recording">${sfIcon("xmark", 13)}</button>
+        </div>`;
+      }).join(""));
+      syncHeight(true);
+    }
+
+    function handleVoiceEvent(msg) {
+      if (!msg || typeof msg !== "object") return;
+      switch (msg.kind) {
+        case "drafts": {
+          voiceDrafts = Array.isArray(msg.items) ? msg.items : [];
+          renderVoiceDrafts();
+          break;
+        }
+        case "level": {
+          if (voice.phase !== "recording") return;
+          const lvl = Math.max(0, Math.min(1, Number(msg.level) || 0));
+          // Symmetric center-out wave: push new sample into the center and ripple outward
+          const next = voice.levels.slice();
+          const mid = Math.floor(VOICE_WAVE_BARS / 2);
+          for (let i = 0; i < mid - 1; i += 1) next[i] = next[i + 1];
+          for (let i = VOICE_WAVE_BARS - 1; i > mid; i -= 1) next[i] = next[i - 1];
+          const live = Math.max(0.06, lvl);
+          next[mid - 1] = live;
+          next[mid] = live;
+          voice.levels = next;
+          renderVoiceWave();
+          break;
+        }
+        case "partial": {
+          if (voice.phase === "idle") return;
+          voice.text = String(msg.text || "");
+          voice.utterances = Array.isArray(msg.utterances) ? msg.utterances : [];
+          renderVoicePreview();
+          syncHeight(true);
+          break;
+        }
+        case "finalizing": {
+          if (voice.phase === "idle") return;
+          voice.phase = "finalizing";
+          if (msg.mode === "send" || msg.mode === "stop") voice.finishMode = msg.mode;
+          renderVoiceUI();
+          break;
+        }
+        case "final": {
+          // The device keeps the recording until the text is in the draft; tell it once it is.
+          const ack = () => { if (msg.draftId) post({ action: "voiceDelivered", draftId: String(msg.draftId) }); };
+          if (voice.phase === "idle") {
+            // A recording that outlived its composer, transcribed from the device's copy: add it to the draft.
+            const recovered = String(msg.text || "").trim();
+            if (recovered && !inputEl) return;
+            if (recovered) {
+              if (msg.audioPath) voiceRecordings.push(String(msg.audioPath));
+              setText(joinDraftAndVoice(getText(), recovered));
+              scheduleDraftSync();
+            }
+            ack();
+            return;
+          }
+          ack();
+          const mode = (msg.mode === "send" || msg.mode === "stop") ? msg.mode : voice.finishMode;
+          const pre = voice.preDraft;
+          const finalVoice = String(msg.text || "").trim();
+          exitVoiceToIdle(false);
+          if (finalVoice && msg.audioPath) voiceRecordings.push(String(msg.audioPath));
+          if (mode === "send") {
+            if (!finalVoice) {
+              setText(pre);
+              return;
+            }
+            const combined = joinDraftAndVoice(pre, finalVoice);
+            setText(combined);
+            submit("steer");
+            return;
+          }
+          const combined = joinDraftAndVoice(pre, finalVoice);
+          setText(combined);
+          // The stop button leaves the keyboard down; a tap on the field ended it to edit.
+          if (voice.editAfter) focus();
+          voice.editAfter = false;
+          scheduleDraftSync();
+          break;
+        }
+        case "cancelled": {
+          if (voice.phase === "idle") return;
+          exitVoiceToIdle(true);
+          break;
+        }
+        case "error": {
+          const wasActive = voice.phase !== "idle";
+          if (wasActive) exitVoiceToIdle(true);
+          showError(msg.message || "Voice input failed", 4000);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    // A call in the middle of a change can measure a passing height: ending voice input drops the
+    // voice bar (shorter) and then fills in the text (as tall as before), in one task. The
+    // ResizeObserver sees no change across that task and never corrects it, so the box stayed placed
+    // for the shorter height and hung below the window (the user, Mac, build 314). Each call therefore
+    // measures once more in the next frame, before it is painted.
+    let remeasure = 0;
     function syncHeight(notify) {
       const h = dock.hidden ? 0 : Math.ceil(dock.getBoundingClientRect().height);
       if (h !== lastDockHeight) {
@@ -1705,6 +2200,12 @@
         if (notify && onHeightChange) onHeightChange(h);
       }
       syncMask();
+      if (!remeasure) {
+        remeasure = requestAnimationFrame(() => {
+          syncHeight(true);
+          remeasure = 0;
+        });
+      }
       return h;
     }
 
@@ -1720,7 +2221,6 @@
 
     if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(() => {
-        fitChips();
         syncHeight(true);
       });
       // Border box: the safe area and keyboard inset are the dock's padding, and a padding change alone
@@ -1732,6 +2232,11 @@
     function handleEscape() {
       if (complete) {
         dismissComplete();
+        return true;
+      }
+      if (voice.phase !== "idle") {
+        exitVoiceToIdle(true);
+        post({ action: "voiceCancel" });
         return true;
       }
       if (openMenu) {
@@ -1749,9 +2254,28 @@
       return false;
     }
 
+    function configureLayoutSig(s) {
+      const mSig = (s.models || []).map((m) => (m && m.id ? `${m.id}:${m.name || m.label || ""}` : "")).join(",");
+      const fSig = (s.folders || []).map((f) => (typeof f === "string" ? f : `${f && f.path || ""}:${f && f.name || ""}`)).join(",");
+      const eSig = (s.engines || []).map((e) => (e ? `${e.mode}:${e.name}:${e.model || ""}:${(e.models || []).length}` : "")).join(",");
+      return `${s.screen}|${s.sessionId || ""}|${s.readOnly ? 1 : 0}|${s.readOnlyText || ""}|${s.placeholder || ""}|` +
+        `${s.model || ""}|${mSig}|${s.homeMode || ""}|${s.selectedFolder || ""}|${fSig}|${eSig}|` +
+        `${s.machine || ""}|${s.engine || ""}|${s.folderLabel || ""}|${s.error || ""}`;
+    }
+    function configureBtnSig(s) {
+      return `${s.screen}|${s.working ? 1 : 0}|${s.sending ? 1 : 0}|${s.stopping ? 1 : 0}|${s.readOnly ? 1 : 0}`;
+    }
+    function configureTargetSig(t) {
+      return t && t.name ? `${t.id || ""}:${t.name}:${t.label || ""}` : "";
+    }
+    let lastLayoutSig = "";
+    let lastBtnSig = "";
+    let lastTgtSig = "";
+
     return {
       configure(next, optsCfg) {
         const sessionChanged = next.screen !== state.screen || next.sessionId !== state.sessionId;
+        const hasDraft = Boolean(optsCfg && typeof optsCfg.draft === "string");
         if (sessionChanged && draftTimer) {
           clearTimeout(draftTimer);
           draftTimer = null;
@@ -1762,7 +2286,27 @@
         state = Object.assign({}, state, next);
         if (sessionChanged || state.readOnly) {
           resetDrag();
+          if (voice.phase !== "idle") exitVoiceToIdle(true);
         }
+        const layoutSig = configureLayoutSig(state);
+        const btnSig = configureBtnSig(state);
+        const tgtSig = configureTargetSig(state.target);
+        const dockOk = state.screen === "none" ? dock.hidden : !dock.hidden;
+        const scaffoldOk = state.screen === "none" || state.readOnly ? dockOk : (dockOk && Boolean(inputEl && slot.contains(inputEl)));
+        if (!sessionChanged && !hasDraft && scaffoldOk && layoutSig === lastLayoutSig) {
+          if (btnSig !== lastBtnSig) {
+            lastBtnSig = btnSig;
+            syncActionButton();
+          }
+          if (tgtSig !== lastTgtSig) {
+            lastTgtSig = tgtSig;
+            if (inputEl) applyTarget(state.target);
+          }
+          return;
+        }
+        lastLayoutSig = layoutSig;
+        lastBtnSig = btnSig;
+        lastTgtSig = tgtSig;
         ensureScaffold();
         if (sessionChanged) {
           attachments = [];
@@ -1775,26 +2319,30 @@
           closeComplete();
           renderAttachments();
           renderError();
-          if (!(optsCfg && typeof optsCfg.draft === "string")) {
+          if (!hasDraft) {
             setText("");
           }
         }
-        if (optsCfg && typeof optsCfg.draft === "string") {
+        if (hasDraft) {
           setText(optsCfg.draft);
         }
         if (inputEl) applyTarget(state.target);
         syncHeight(false);
       },
       // Adds the quote at the end of the draft and leaves the caret on a new line under it.
-      insertQuote(rawText) {
-        if (state.screen !== "chat" || state.readOnly) return;
+      // `unique`: a quote the draft already holds is not added again. `focus: false` (a swipe on
+      // touch) leaves the keyboard down. Returns whether the draft changed.
+      insertQuote(rawText, opts = {}) {
+        if (state.screen !== "chat" || state.readOnly) return false;
         const quoted = quoteLines(rawText);
-        if (!quoted) return;
+        if (!quoted) return false;
         const draft = getText().replace(/\s+$/, "");
+        if (opts.unique && `\n${draft}\n`.includes(`\n${quoted}\n`)) return false;
         setText(`${draft ? draft + "\n\n" : ""}${quoted}\n\u200b`);
-        focus();
+        if (opts.focus !== false) focus();
         syncHeight(false);
         scheduleDraftSync();
+        return true;
       },
       appendAttachments: appendNativeAttachments,
       addFiles,
@@ -1802,6 +2350,8 @@
       submit,
       clearDraft,
       handleEscape,
+      handleVoiceEnter,
+      handleUnfocusedEnter,
       isComposingRecently: () => composing || (performance.now() - compositionEndedAt < 80),
       isInputFocused: () => Boolean(inputEl && document.activeElement === inputEl),
       repositionMenus,
@@ -1819,9 +2369,21 @@
         lastTargetKey = "";
         renderMenusAndChrome();
       },
+      // The Voice Input command (⌘D): starts recording, or stops it like Enter.
+      toggleVoice() {
+        if (voice.phase === "idle") startVoiceClick();
+        else handleVoiceEnter();
+      },
       getAttachments: () => attachments.slice(),
       getText,
       syncHeight: () => syncHeight(false),
+      handleVoiceEvent,
+      getVoiceState: () => ({
+        phase: voice.phase,
+        finishMode: voice.finishMode,
+        preDraft: voice.preDraft,
+        text: voice.text,
+      }),
     };
   }
 

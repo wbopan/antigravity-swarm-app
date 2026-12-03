@@ -17,7 +17,7 @@
   "use strict";
 
   const LIQUID = [
-    ".plus-btn", ".tool-chip", ".send-btn", ".embed-expand-btn", ".selection-reply",
+    ".plus-btn", ".tool-chip", ".send-btn", ".voice-btn", ".voice-slot", ".embed-expand-btn", ".selection-reply",
   ].join(",");
   const ROW = [
     ".checklist", ".artifact-card", ".home-active-row", ".question-opt", ".question-btn", ".earlier-btn",
@@ -114,12 +114,16 @@
     s.glow.style.opacity = Math.max(0, Math.min(1, s.light.value)).toFixed(3);
   }
 
+  // Springs run on the clock, not the frame count: on a busy main thread (100 ms frames while a reply
+  // streams on the Mac) a press still springs back in its own time instead of in slow motion. Steps
+  // of at most 4 ms keep the stiffest spring stable; a stall longer than 0.25 s is not caught up.
   function tick(now) {
-    const dt = Math.min(0.05, last ? (now - last) / 1000 : 1 / 60);
+    const dt = Math.min(0.25, Math.max(0, now - last) / 1000);
+    const steps = Math.max(1, Math.ceil(dt / 0.004));
     last = now;
     for (const s of springs.values()) {
       const all = [s.scale, s.sx, s.tx, s.ty, s.light];
-      for (let i = 0; i < 4; i++) all.forEach((sp) => sp.step(dt / 4)); // sub-steps keep stiff springs stable
+      for (let i = 0; i < steps; i++) all.forEach((sp) => sp.step(dt / steps));
       if (s.pointer === null && all.every((sp) => sp.settled)) {
         all.forEach((sp) => sp.snap());
         s.el.style.translate = "";
@@ -132,9 +136,9 @@
       paint(s);
     }
     frame = springs.size ? requestAnimationFrame(tick) : 0;
-    if (!frame) last = 0;
   }
-  const run = () => { if (!frame) frame = requestAnimationFrame(tick); };
+  // The clock starts at the press, not at the first frame, which comes 100 ms or more later on a busy page.
+  const run = () => { if (!frame) { last = performance.now(); frame = requestAnimationFrame(tick); } };
 
   // About 10 pt larger on a 44 pt button, as the toolbar's glass buttons grow; less on wide pills.
   const growFor = (r) => Math.min(0.24, 18 / Math.max(r.width, r.height, 1));
@@ -224,7 +228,7 @@
       return;
     }
     releaseHeld(false);
-    const h = { el, kind, pointer: e.pointerId, lit: false, x: e.clientX, y: e.clientY, timer: 0 };
+    const h = { el, kind, pointer: e.pointerId, lit: false, x: e.clientX, y: e.clientY, rect: el.getBoundingClientRect(), timer: 0 };
     held = h;
     if (e.pointerType === "mouse" || inFixedChrome(el)) light(h);
     else h.timer = setTimeout(() => { if (held === h) light(h); }, SCROLL_DELAY);
@@ -234,7 +238,7 @@
     if (held && held.pointer === e.pointerId) {
       // A finger that drifts is a scroll in the making; the scroll itself sends pointercancel.
       if (Math.hypot(e.clientX - held.x, e.clientY - held.y) > 10 && !held.lit) releaseHeld(false);
-      else if (held.lit && !within(held.el.getBoundingClientRect(), e.clientX, e.clientY, CANCEL_MARGIN)) releaseHeld(false);
+      else if (held.lit && !within(held.rect, e.clientX, e.clientY, CANCEL_MARGIN)) releaseHeld(false);
     }
     for (const s of springs.values()) {
       if (s.pointer !== e.pointerId) continue;

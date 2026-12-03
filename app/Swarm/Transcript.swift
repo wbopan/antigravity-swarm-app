@@ -304,9 +304,8 @@ struct ToolCall {
         return n.doubleValue
     }
 
-    /// A path on the runner's Mac with its home folder as `~`.
     static func home(_ s: String) -> String {
-        s.replacing(/\/Users\/[^\/\s]+/, with: "~")
+        s.replacingOccurrences(of: "^/Users/[^/]+", with: "~", options: .regularExpression)
     }
 }
 

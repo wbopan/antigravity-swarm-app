@@ -17,6 +17,8 @@ extension Color {
     static let line = Color(.separator)
     static let ink2 = Color(.secondaryLabel)
     static let accentSoft = Color.accentColor.opacity(0.14)
+    /// Glass controls over a remote desktop or other dark content: a charcoal tint keeps them legible.
+    static let darkGlassTint = Color(white: 0.14).opacity(0.65)
 
     /// Syntax colors for native code blocks, the same values as the page's `--tok-*` (Xcode's
     /// light and dark themes).
@@ -77,8 +79,21 @@ enum Corner {
 }
 
 /// Animation curves (`--t-quick`, `--t-standard`, `--t-slow` on the pages). Animate only a real
-/// change of state or position, and never fade something in unless the fade hides a flicker.
+/// change of state or position. A large area whose content is replaced takes the page transition
+/// (`leave`, `arrive`; DESIGN.md "Page transitions") and nothing else.
 enum Motion {
+    /// Page transition, out: the old content of an area fades away from the moment of the tap
+    /// (`--t-leave`, ease-in).
+    static let leave = Animation.easeIn(duration: 0.15)
+    /// Page transition, in: the new content fades in once it is laid out and painted
+    /// (`--t-arrive`, ease-out).
+    static let arrive = Animation.easeOut(duration: 0.2)
+    /// The same two for UIKit (`PageTransition`).
+    static let leaveTime: TimeInterval = 0.15
+    static let arriveTime: TimeInterval = 0.2
+    /// How long a placeholder (a spinner) waits before it shows: content that comes sooner never
+    /// has one (`--t-wait`).
+    static let wait: TimeInterval = 1
     /// Small fades and toggles: a step opening, a tick appearing.
     static let quick = Animation.easeOut(duration: 0.15)
     /// A control or row changing state, a swipe settling.
@@ -94,17 +109,29 @@ enum Space {
     /// Side margin of the conversation and the Overview on the phone, in line with the toolbar's
     /// round buttons (`--pad-x`).
     static let side: CGFloat = 16
+    /// Width of the strip along each side of the screen where a horizontal swipe belongs to the
+    /// drawers (Chats on the left, the right pane on the right) and nothing in the page takes it
+    /// (`--edge-swipe`; swipe to quote yields it). the user found 32 too narrow (2026-12-01): a thumb
+    /// aimed at the edge lands 20 to 45 pt in.
+    static let edgeSwipe: CGFloat = 56
 }
 
 extension View {
     /// Liquid Glass surface for a custom control drawn as a circle or capsule (top-bar buttons,
-    /// capsule menus). It draws `hitFill` under the glass: on the Mac only drawn pixels take a
-    /// click, so a clear label under glass answered on its glyph or text alone and `contentShape`
-    /// did not help.
-    func glassControl<S: Shape>(_ shape: S) -> some View {
-        background(Color.hitFill, in: shape)
+    /// capsule menus). `tint` is an optional fill under the glass, such as the dark backing over
+    /// Remote Desktop. Without a tint it still draws `hitFill`: on the Mac only drawn
+    /// pixels take a click, so a clear label under glass answered on its glyph or text alone and
+    /// `contentShape` did not help (build 83 dropped the old opaque fills and broke this).
+    func glassControl<S: Shape>(_ shape: S, tint: Color? = nil) -> some View {
+        background(tint ?? Color.hitFill, in: shape)
             .glassEffect(.regular.interactive(), in: shape)
             .contentShape(shape)
+    }
+
+    /// A floating glass panel that is not itself a control (the command center): Liquid Glass
+    /// without the press feedback of `glassControl`.
+    func glassPanel<S: Shape>(_ shape: S) -> some View {
+        glassEffect(.regular, in: shape)
     }
 
     /// The whole `shape` takes clicks and taps, also on the Mac where a clear area does not:

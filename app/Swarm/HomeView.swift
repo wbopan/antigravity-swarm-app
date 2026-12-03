@@ -10,12 +10,12 @@ struct HomeView: View {
     let host: ChatWebHost
     let open: (String) -> Void
 
-    @State private var sending = false
     @State private var error: String?
     @State private var showPhotos = false
     @State private var showFiles = false
     @State private var photos: [PhotosPickerItem] = []
     @State private var previewImages: PreviewRequest?
+    @State private var hostOwnerID = UUID()
 
     private var active: [SessionSummary] {
         model.sessions.filter { s in
@@ -35,7 +35,6 @@ struct HomeView: View {
         h.combine(model.meta?.claudeModel)
         h.combine(model.meta?.folders)
         h.combine(active)
-        h.combine(sending)
         h.combine(error)
         h.combine(model.connected)
         h.combine(model.connectionTrouble)
@@ -44,6 +43,7 @@ struct HomeView: View {
     }
 
     var body: some View {
+        let _ = Perf.count("body.HomeView")
         ChatWebView(host: host)
             .ignoresSafeArea(.container, edges: [.top, .bottom])
             .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -76,9 +76,14 @@ struct HomeView: View {
             }
             .onAppear {
                 host.topInset = 0
+                host.claimOwner(hostOwnerID)
                 bindHost()
                 pushHome()
-                if nav.keys.focusHome || UserDefaults.standard.bool(forKey: "focus") {
+                nav.syncPaneHostVisibility()
+                // New Chat, and Home itself wherever typing needs no on-screen keyboard (launch, the
+                // last chat closed): the cursor waits in the composer, as when a chat opens.
+                let keyboard = HardwareKeyboard.isConnected && UserDefaults.standard.string(forKey: "cycle") == nil
+                if nav.keys.focusHome || keyboard || UserDefaults.standard.bool(forKey: "focus") {
                     nav.keys.focusHome = false
                     host.sendCommand("focus")
                 }
@@ -88,6 +93,9 @@ struct HomeView: View {
             }
             .onChange(of: syncToken) { _, _ in
                 if nav.current == nil { pushHome() }
+            }
+            .onDisappear {
+                host.releaseOwner(hostOwnerID, hide: false)
             }
             .toolbar {
                 if nav.hasDrawer {
@@ -102,6 +110,7 @@ struct HomeView: View {
 
     private func bindHost() {
         host.apiProvider = { [model] in model.api }
+        host.mentionProvider = Mentions.provider(model)
         host.onAction = { action in
             handleWebAction(action)
         }
@@ -122,8 +131,9 @@ struct HomeView: View {
             model: model.newModel ?? model.newDefaultModel,
             models: model.newModels,
             engines: engines,
+            machine: model.meta?.machine ?? "",
             active: active,
-            sending: sending,
+            sending: false,
             error: shownError,
             draft: model.drafts[""] ?? ""
         )
@@ -187,30 +197,17 @@ struct HomeView: View {
         }
     }
 
+    /// The new conversation opens at once with the message as "Sending"; the runner makes it in the
+    /// background (`AppModel.startNew`).
     private func start(rawText: String, incoming: [IncomingAttachment]) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = incoming.compactMap { $0.resolve() }
-        guard !text.isEmpty || !files.isEmpty, !sending else { return }
-        sending = true
+        guard !text.isEmpty || !files.isEmpty else { return }
         error = nil
-        pushHome()
-        Task {
-            do {
-                let id = try await model.create(text: text, attachments: files)
-                model.drafts[""] = ""
-                sending = false
-                if nav.current == nil {
-                    host.sendCommand("clearDraft")
-                    open(id)
-                }
-            } catch {
-                self.error = error.localizedDescription
-                sending = false
-                if nav.current == nil {
-                    pushHome()
-                }
-            }
-        }
+        let id = model.startNew(text: text, attachments: files)
+        model.drafts[""] = ""
+        host.sendCommand("clearDraft")
+        open(id)
     }
 
     private func stagePhotos(_ items: [PhotosPickerItem]) async {

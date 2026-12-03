@@ -1,7 +1,7 @@
 // Builds Swarm/Web/bloub-data.js, the avatar tables Agentix draws from (Swift and the page alike).
 // Source: github.com/jeremy-prt/bloub (MIT), pinned below. Run with bun:
 //   git clone https://github.com/jeremy-prt/bloub ~/tmp/bloub && git -C ~/tmp/bloub checkout b4bb3c1
-//   BLOUB=~/tmp/bloub bun scripts/bloub_tables.ts
+//   BLOUB=~/tmp/bloub bun ios/scripts/bloub_tables.ts
 // Each entry is one resting frame of the engine (state idle, no blink) for a shape and a face:
 // `b` the 64 outline points (x, y pairs, ball radius 100) drawn as a closed Catmull-Rom curve with
 // tension 1/6, `e` the two eyes as [w, h, a, b, c, d, tx, ty]: a w by h capsule centred on the

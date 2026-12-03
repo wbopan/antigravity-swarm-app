@@ -1,16 +1,41 @@
 #!/bin/bash
 # Install or restart the Agentix runner as a user service running from this checkout: a launchd user agent on
 # macOS, a systemd user unit on Linux.
-#   bash server/install.sh
+#   bash runner/install.sh [machine-name]
+#
+# Modes:
+# - Direct mode (no swarmd): omit machine-name, or pass no AGENTIX_SWARMD. Set RUNNER_HOST=0.0.0.0 and
+#   RUNNER_TOKEN=<secret> if connecting from an iPhone/iPad over LAN/Tailscale.
+# - Cloud swarmd mode: put your worker URL in AGENTIX_SWARMD (or ~/.config/agentix/swarmd), your runner key
+#   in ~/.config/agentix/runner.key, and pass a machine name once (saved in ~/.config/agentix/machine).
+#
 # Optional environment, written into the service: RUNNER_HOST (default 127.0.0.1), RUNNER_PORT (default 41120),
-# RUNNER_TOKEN (bearer token the app must send; set it whenever RUNNER_HOST is not 127.0.0.1), RUNNER_AGY (path to
-# agy, default ~/.local/bin/agy), RUNNER_STATE (state folder, default ~/.local/share/agentix).
-# Restarting the runner leaves running conversations alone: agyhost.py keeps the agy and Claude processes, and the
-# new runner connects to them again.
+# RUNNER_TOKEN, RUNNER_AGY (default ~/.local/bin/agy), RUNNER_STATE (default ~/.local/share/agentix),
+# AGENTIX_SWARMD (e.g. https://agentix.example.com).
+# Restarting the runner leaves running conversations alone: agyhost.py keeps the agy and Claude processes.
 set -euo pipefail
 LABEL=local.agentix-runner
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/runner.py"
 STATE="${RUNNER_STATE:-$HOME/.local/share/agentix}"
+MACHINE_FILE="$HOME/.config/agentix/machine"
+EXISTING=$(tr -d '[:space:]' < "$MACHINE_FILE" 2>/dev/null || true)
+
+if [ $# -ge 1 ] && [ -n "$1" ]; then
+  MACHINE="$1"
+  if [ -n "$EXISTING" ] && [ "$MACHINE" != "$EXISTING" ]; then
+    echo "error: this machine is already named '$EXISTING' ($MACHINE_FILE)." >&2
+    echo "Refusing to rename it to '$MACHINE'." >&2
+    echo "To rename intentionally: rm '$MACHINE_FILE' and re-run." >&2
+    exit 1
+  fi
+  if [[ ! "$MACHINE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "$MACHINE" =~ ^(main|master|HEAD)$ ]]; then
+    echo "error: invalid machine name '$MACHINE' (looks like a git branch or invalid identifier)." >&2
+    exit 1
+  fi
+  mkdir -p "$HOME/.config/agentix"
+  echo "$MACHINE" > "$MACHINE_FILE"
+fi
+
 mkdir -p "$STATE"
 
 # Claude Code conversations go through claude-agent-acp (the Agent SDK's ACP adapter), which runs the claude binary
@@ -31,7 +56,7 @@ if [ "$(uname)" = Darwin ]; then
   PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
   mkdir -p "$HOME/Library/LaunchAgents"
   ENVXML=""
-  for k in RUNNER_HOST RUNNER_PORT RUNNER_TOKEN RUNNER_AGY RUNNER_STATE; do
+  for k in RUNNER_HOST RUNNER_PORT RUNNER_TOKEN RUNNER_AGY RUNNER_STATE AGENTIX_SWARMD; do
     [ -n "${!k:-}" ] && ENVXML+="<key>$k</key><string>${!k}</string>"
   done
   cat > "$PLIST" <<PL
@@ -52,12 +77,13 @@ if [ "$(uname)" = Darwin ]; then
 PL
   chmod 600 "$PLIST"  # it may hold RUNNER_TOKEN
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && break; sleep 1; done
+  launchctl print "gui/$(id -u)/$LABEL" >/dev/null
 else
   UNIT="$HOME/.config/systemd/user/agentix-runner.service"
   mkdir -p "$(dirname "$UNIT")"
   ENVLINES=""
-  for k in RUNNER_HOST RUNNER_PORT RUNNER_TOKEN RUNNER_AGY RUNNER_STATE; do
+  for k in RUNNER_HOST RUNNER_PORT RUNNER_TOKEN RUNNER_AGY RUNNER_STATE AGENTIX_SWARMD; do
     [ -n "${!k:-}" ] && ENVLINES+="Environment=$k=${!k}"$'\n'
   done
   cat > "$UNIT" <<UN

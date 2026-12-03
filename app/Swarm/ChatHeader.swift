@@ -30,6 +30,7 @@ struct ChatHeader: View {
     var titlebarInteractive = true
 
     var body: some View {
+        let _ = Perf.count("body.ChatHeader")
         let size = fontSize ?? nameSize
         Menu {
             AgentMenu(id: id)

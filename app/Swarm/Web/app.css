@@ -44,7 +44,7 @@
   --font-code: calc(13px * var(--text-scale, 1));
   --font-table: calc(15px * var(--text-scale, 1));
   --btn-size: 40px;
-  /* The iOS composer: a 48 pt + and a 48 pt capsule, 12 pt apart. Sizes were tuned on the
+  /* The iOS composer: a 48 pt + and a 48 pt capsule, 12 pt apart. Sizes are the user's eye on the
      device: 52 was too tall, 40 (Messages in the simulator) and 44 too small. */
   --composer-btn: 40px;
   --composer-pad: 4px;
@@ -108,7 +108,7 @@
 }
 
 /* Mac Catalyst typography & control scale: the iPhone sizes times 0.8, rounded, the same as
-   Theme.swift's Font.ui and ui() (one Mac scale for native and web). */
+   Theme.swift's Font.ui and ui() (the user 2026-11-30: one Mac scale for native and web). */
 html[data-platform="mac"] {
   --font-body: calc(14px * var(--text-scale, 1));
   --line-body: 1.6;
@@ -236,7 +236,6 @@ body {
   font: 400 var(--font-body)/var(--line-body) -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   font-optical-sizing: auto;
   font-synthesis-weight: none;
-  text-rendering: optimizeLegibility;
   /* Light mode uses native CoreText/WebKit auto smoothing so SF Pro keeps its true stem weight */
   -webkit-font-smoothing: auto;
   -webkit-user-select: none;
@@ -346,7 +345,9 @@ a[href] {
 /* System SF Symbols (overridden at init with @3x UIImage(systemName:) alpha-mask PNGs in native builds;
    precision Apple SF-proportioned SVG masks serve as fallback in standalone Playwright previews). */
 :root {
+  --sf-mask-mic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='8.5' y='2.8' width='7' height='11.4' rx='3.5' fill='none' stroke='%23000' stroke-width='1.85'/%3E%3Cpath d='M5.4 11.2a6.6 6.6 0 0 0 13.2 0' fill='none' stroke='%23000' stroke-width='1.85' stroke-linecap='round'/%3E%3Cpath d='M12 17.8v3.4M8.8 21.2h6.4' fill='none' stroke='%23000' stroke-width='1.85' stroke-linecap='round'/%3E%3C/svg%3E");
   --sf-mask-stop-fill: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='5' y='5' width='14' height='14' rx='3.2' fill='%23000'/%3E%3C/svg%3E");
+  --sf-mask-xmark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6.2 6.2L17.8 17.8M17.8 6.2L6.2 17.8' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E");
   --sf-mask-paperplane-fill: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M21.4 3.1 2.9 10.2c-.8.3-.8 1.4 0 1.7l6.9 2.4 2.4 6.9c.3.8 1.4.8 1.7 0L21 3.6c.1-.4-.2-.7-.6-.5zM10.6 13.4l6.3-6.3'/%3E%3C/svg%3E");
 }
 
@@ -393,10 +394,13 @@ a[href] {
 /* ---- Main document container (uses WKWebView.scrollView as primary scroll) ---- */
 
 /* A switched-to transcript stays hidden until it sits at its end, then shows at once. */
-#root.arriving { opacity: 0; }
+/* The page transition's second half (DESIGN.md): a chat stays hidden until it sits at its end
+   (`arrive()` in app.js), then fades in. Hiding is at once. */
+#root.arriving { opacity: 0; transition: none; }
 #root {
+  transition: opacity var(--t-arrive) ease-out;
   width: 100%;
-  max-width: 820px;
+  max-width: calc(var(--read-w) + 2 * var(--pad-x));
   margin: 0 auto;
   padding-left: var(--pad-x);
   padding-right: var(--pad-x);
@@ -413,14 +417,51 @@ a[href] {
 }
 
 /* Messages-style time stamp above a message that comes after a long pause. */
+/* The line above a turn the user did not start (renderSourceHtml): what started it and when. Its arc
+   is a quarter circle rising from the left edge of the turn's text to the middle of the line, 3 px
+   short of the chip's icon, whose box is 1.3em tall: the arc's top end sits 0.075 of its size
+   below its top, so a size of 0.703em puts it at 0.65em. The room above matches the room between
+   the user's message and the reply under it (20 px with the slot's 8). */
+.turn-source {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 12px;
+  color: var(--ink2);
+  font-size: var(--font-ui);
+  line-height: 1.3;
+}
+.turn-source-link {
+  width: .703em;
+  height: .703em;
+  flex: none;
+  align-self: flex-end;
+  margin-right: -3px;
+}
+.turn-source-link path { fill: none; stroke: var(--ink3); stroke-width: 1.5; stroke-linecap: round; }
+.turn-source-glyph { display: inline-flex; flex: none; }
+.turn-source-mark { width: 15px; height: 15px; fill: currentColor; }
+.turn-source-system { color: var(--ink); font-weight: 500; }
+.turn-source-who { display: inline-flex; min-width: 0; }
+.turn-source .member-ref { background: none; padding: 0; color: var(--ink); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.turn-source .member-ref:hover { background: none; }
+.turn-source-time { flex: none; }
+/* Bare time line rendered inside an agent block (replacing the old centered timestamp): keep the
+   same 8 px room below it as a standalone source block. */
+.turn-source.turn-time { margin-bottom: 8px; }
+
 .time-sep {
   align-self: stretch;
   text-align: center;
   color: var(--ink2);
   font-size: var(--font-sub);
   font-weight: 500;
-  margin: 10px 0 2px;
+  margin: 14px 0 2px;
 }
+.transcript-blocks > :first-child > .time-sep { margin-top: 2px; }
+.time-sep + .turn-source { margin-top: 6px; }
+.time-sep + .block-user { margin-top: 6px; }
 
 .earlier-wrap {
   display: flex;
@@ -500,9 +541,24 @@ a[href] {
   /* The room above and below your message comes out even. */
   margin: 14px 0 12px;
 }
-/* Your messages one after another stack like Messages: only the slot's 8 px between them. */
-.transcript-blocks > :has(> .block-user):has(+ * > .block-user) > .block-user { margin-bottom: 0; }
-.transcript-blocks > :has(> .block-user) + * > .block-user { margin-top: 0; }
+/* Quiet metadata above a blue bubble: who sent a brief (`.user-from`) or when a message arrived
+   (`.user-time`), matching `.turn-source`'s type scale and chip style. */
+.user-from,
+.user-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink2);
+  font-size: var(--font-ui);
+  line-height: 1.3;
+  margin-right: 8px;
+}
+.user-from .member-ref { background: none; padding: 0; color: var(--ink); font-weight: 500; }
+.user-from .member-ref:hover { background: none; }
+/* Your messages one after another stack like Messages: only the slot's 8 px between them, unless
+   a pause (user-time) or day boundary (time-sep) separates them. */
+.transcript-blocks > :has(> .block-user):has(+ * > .block-user:not(.with-time)) > .block-user { margin-bottom: 0; }
+.transcript-blocks > :has(> .block-user) + * > .block-user:not(.with-time) { margin-top: 0; }
 
 .user-media-grid {
   display: grid;
@@ -541,7 +597,17 @@ a[href] {
   object-fit: cover;
   max-height: 260px;
 }
-.user-media-grid.count-1 .user-media-tile img {
+/* Sized from the picture's known size before it loads: the image fills the box it was given. */
+.user-media-grid.count-1 .user-media-tile.sized img {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-width: none;
+  max-height: none;
+  object-fit: cover;
+}
+.user-media-grid.count-1 .user-media-tile:not(.sized) img {
   width: auto;
   height: auto;
   max-width: 280px;
@@ -784,7 +850,7 @@ a[href] {
 @keyframes copy-pop { from { scale: .4; opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .md-copy-btn.copied .sym { animation: none; } }
 
-/* Code wraps instead of scrolling sideways: a long command on an iPhone
+/* Code wraps instead of scrolling sideways (the user, 2026-11-21): a long command on an iPhone
    was a line you had to drag. */
 .md-code pre {
   margin: 0;
@@ -932,21 +998,25 @@ a[href] {
 
 /* ---- Member Reference & Board Card ---- */
 
-/* An agent named in running text is a token of that line: same font, size and weight, an inline box
-   that adds no height (the tint is padding around the glyphs, as inline code has), and a mark sized
-   to the text and centred on it. */
+/* An agent named in running text is a token of that line: same font, size and weight, and a mark
+   sized to the text and centred on it. It is one atomic box (inline-block) so the line never breaks
+   between the mark and the name: WebKit still broke after the mark of an inline nowrap span (the user,
+   2026-12-01, a mark alone at a line's end). Its own line height (1.2) plus 1px keeps it inside the
+   text's line, so it adds no height, as the inline tint did. */
 .member-ref {
-  display: inline;
+  display: inline-block;
+  line-height: 1.2;
   padding: 1px 4px 1px 3px;
   border-radius: var(--r-mark);
   background: rgba(127, 127, 127, .12);
   white-space: nowrap;
+  text-indent: 0;
   cursor: pointer;
-  -webkit-box-decoration-break: clone;
-  box-decoration-break: clone;
   -webkit-user-select: none;
   user-select: none;
 }
+.member-ref:not([role="link"]) { cursor: inherit; }
+.member-ref.unknown .member-ref-name { color: var(--ink2); }
 .member-ref:hover { background: rgba(127, 127, 127, .2); }
 /* In a blue bubble the chip is a white tint, like inline code there, and the name stays white. */
 .user-text .member-ref { background: rgba(255, 255, 255, .2); color: #fff; }
@@ -1217,13 +1287,26 @@ a[href] {
 
 .home-view {
   /* Exactly the viewport minus #root's own padding, so an empty Home never scrolls. */
-  min-height: calc(100dvh - var(--inset-top) - var(--safe-top) - 12px - var(--dock-height) - 22px);
+  min-height: calc(var(--vp-h, 100dvh) - var(--inset-top) - var(--safe-top) - 12px - var(--dock-height) - 22px);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 24px;
   text-align: center;
+}
+/* iPhone: New Chat is laid out for the screen without the keyboard and hangs from the
+   composer, like a transcript. When the keyboard comes up it rides up with the composer as one
+   piece; centred in the shorter view it moved against the keyboard's animation and dipped first. */
+html[data-phone="1"] .home-view {
+  /* The one-line composer's height (167px with its bottom inset), not --dock-height: a taller
+     composer (more lines, kept recordings) must not push the lifted title into the top bar. */
+  min-height: calc(var(--rest-height, var(--vp-h, 100dvh)) - var(--inset-top) - var(--safe-top) - 12px - 167px - 22px);
+  margin-top: calc(var(--vp-h, 100dvh) - var(--rest-height, var(--vp-h, 100dvh)));
+  margin-bottom: calc(167px - max(var(--dock-height), 167px));
+  /* Sits a little below the middle, so the title still clears the top bar once the keyboard has lifted it. */
+  box-sizing: border-box;
+  padding-top: 144px;
 }
 .home-title {
   margin: 0;
@@ -1283,8 +1366,9 @@ html[data-platform="mac"] .home-title { font-size: 22px; }
 .composer-mask {
   position: fixed;
   left: 0;
-  right: 0;
-  bottom: 0;
+  /* Anchored like .composer-dock. */
+  top: calc(var(--vp-h, 100dvh) + var(--vv-top, 0px) - var(--composer-mask-height, 0px));
+  width: var(--vp-w, 100vw);
   height: var(--composer-mask-height, 0px);
   z-index: 15;
   pointer-events: none;
@@ -1301,6 +1385,29 @@ html[data-platform="mac"] .home-title { font-size: 22px; }
   );
 }
 .composer-mask[hidden] { display: none; }
+
+/* ---- Swipe to quote (app.js): the dragged block and the reply mark beside it ---- */
+
+.swipe-mark {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 12;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--ink2);
+  background: var(--bubble);
+  pointer-events: none;
+  opacity: 0;
+}
+.swipe-mark.armed { color: var(--ink); }
+.swipe-mark[hidden] { display: none; }
+.swipe-back {
+  transition: transform var(--t-slow) cubic-bezier(.25, 1.35, .45, 1), opacity var(--t-slow) ease;
+}
 
 /* ---- Floating Selection Reply Pill & Message Context Menu ---- */
 
@@ -1347,11 +1454,24 @@ html[data-platform="ios"] .selection-reply {
 
 /* ---- Floating Liquid Glass Composer Dock & Pending Tray ---- */
 
+/* Fixed boxes hang from the page's own size (--vp-w / --vp-h, viewport.js), never from
+   `right:` / `bottom:` / `inset:` or vw/dvh. When the web view changes size (a chat with the right
+   pane open and one without, New Chat, the keyboard), WebKit lays the page out at the new size at
+   once but places fixed boxes by a viewport rect the app process sends later, seconds later on a busy
+   Mac: the composer sat at the old width beside a transcript already at the new one, or below the
+   keyboard, then jumped ("composer 卡住"). `design-lint.js` enforces this.
+   The top is the page's height less the box's own (--dock-height), with no transform. Hung from
+   `top: var(--vp-h)` and moved up by translateY(-100%), the box was laid out below the screen and
+   WebKit cut its Liquid Glass off at the bottom safe area: the glass ended 13 pt short of the box,
+   and while recording the panel's edge ran through the cancel and stop buttons (the user, build 311).
+   `top: 0` with a translate down kept the glass but gave every button in the dock a 774 pt tall
+   accessibility frame. */
 .composer-dock {
   position: fixed;
   left: 0;
-  right: 0;
-  bottom: 0;
+  /* Its own height comes from composer.js (a ResizeObserver, before paint). */
+  top: calc(var(--vp-h, 100dvh) + var(--vv-top, 0px) - var(--dock-height, 0px));
+  width: var(--vp-w, 100vw);
   z-index: 30;
   display: flex;
   flex-direction: column;
@@ -1395,7 +1515,7 @@ html.keyboard-open .composer-dock {
 
 .pending-tray {
   width: 100%;
-  max-width: 820px;
+  max-width: var(--read-w);
   margin: 0 auto;
   display: flex;
   justify-content: flex-end;
@@ -1410,7 +1530,7 @@ html.keyboard-open .composer-dock {
   gap: 6px;
   /* Match .block-user (.user-text) max-width (content column minus its max(44px, 22%) left gutter),
      plus 32px horizontal bleed padding so Liquid Glass outer shadows never clip. */
-  --user-col: calc(min(100vw, 820px) - 2 * var(--pad-x));
+  --user-col: min(100vw - 2 * var(--pad-x), var(--read-w));
   max-width: calc(var(--user-col) - max(44px, var(--user-col) * .22) + 32px);
   max-height: calc(min(38dvh, calc(var(--vv-height) * 0.38), 300px) + 32px);
   overflow: visible;
@@ -1653,7 +1773,7 @@ html[data-platform="ios"] .pending-discard { width: 30px; height: 30px; }
 
 .composer-inner {
   width: 100%;
-  max-width: 820px;
+  max-width: var(--read-w);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -1662,6 +1782,7 @@ html[data-platform="ios"] .pending-discard { width: 30px; height: 30px; }
 }
 .composer-error,
 .composer-box,
+.composer-voice-drafts,
 .readonly-pill {
   pointer-events: auto;
 }
@@ -1674,6 +1795,46 @@ html[data-platform="ios"] .pending-discard { width: 30px; height: 30px; }
   border: var(--hairline) solid var(--line);
   border-radius: 999px;
   padding: 4px 12px;
+}
+
+/* Recordings kept on the device without text yet (VoiceDrafts): one pill each above the composer. */
+.composer-voice-drafts {
+  align-self: center;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+}
+.voice-draft {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 4px 0 14px;
+  border-radius: 999px;
+  color: var(--ink);
+  font-size: var(--font-sub);
+}
+.voice-draft-label { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.voice-draft-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink3);
+  white-space: nowrap;
+}
+.voice-draft-status:empty { display: none; }
+.voice-draft-btn {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
 }
 
 .readonly-pill {
@@ -1876,7 +2037,148 @@ html[data-platform="ios"]:not(.pointer-mouse) .complete-item { min-height: 44px;
   min-width: 0;
 }
 
+.voice-btn { flex: none; transition: background var(--t-quick) ease, color var(--t-quick) ease; }
+/* Touch: a bigger glyph. No overhanging ::after hit area: the composer box is .glass, and the glass
+   material covers painted overflow, so it grew taller (build 99). */
+html:not([data-platform="mac"]) .voice-btn .sf-icon { --sf-size: 22px !important; }
+.voice-btn:disabled { opacity: .38; }
+html[data-platform="mac"] .voice-btn .sf-icon { --sf-size: 16px !important; }
+
 .send-btn { flex: none; transition: color var(--t-quick) ease; }
+
+/* ---- Voice Input (tap mic: cancel / live wave / stop and send) ---- */
+
+.composer-box.voice-active {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.composer-box.voice-active .composer-input {
+  caret-color: transparent;
+}
+
+.composer-voice-preview {
+  position: relative;
+  z-index: 1;
+  max-height: calc(var(--font-body) * var(--line-body) * 6);
+  overflow-y: auto;
+  padding: 6px 12px 2px;
+  font-size: var(--font-body);
+  line-height: var(--line-body);
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.composer-voice-preview::-webkit-scrollbar { display: none; }
+.composer-voice-preview .voice-confirmed {
+  color: var(--ink);
+}
+.composer-voice-preview .voice-pending {
+  color: var(--ink2);
+  opacity: .72;
+}
+
+.composer-voice-bar {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: var(--composer-btn);
+  width: 100%;
+}
+
+.voice-slot {
+  width: var(--composer-btn);
+  height: var(--composer-btn);
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition: background-color var(--t-quick) ease, color var(--t-quick) ease, opacity var(--t-quick) ease;
+}
+.voice-slot:disabled { opacity: .38; }
+.voice-slot.voice-cancel:disabled { opacity: .28; }
+
+html[data-platform="mac"] .voice-slot .sf-icon[data-sf="xmark"] {
+  --sf-size: 12px !important;
+}
+
+.voice-slot.voice-cancel {
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  color: var(--ink2);
+}
+
+.voice-slot.voice-stop {
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  color: var(--ink);
+}
+/* Stop and send sit together on the right; the wave keeps the middle. */
+.voice-slot.voice-stop { margin-right: -2px; }
+html[data-platform="mac"] .voice-slot .sf-icon[data-sf="stop.fill"] {
+  --sf-size: 10px !important;
+}
+
+.voice-slot.voice-send,
+.voice-slot.voice-send:disabled {
+  color: var(--accent);
+  opacity: 1;
+}
+.voice-slot.voice-send .sf-icon[data-sf="paperplane.fill"] { --sf-size: 25px !important; }
+html[data-platform="mac"] .voice-slot.voice-send .sf-icon[data-sf="paperplane.fill"] { --sf-size: 18px !important; }
+
+.voice-center {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--composer-btn);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.voice-wave {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3.5px;
+  height: 34px;
+  max-width: 100%;
+  transition: opacity var(--t-quick) ease, transform var(--t-standard) ease;
+}
+html[data-platform="mac"] .voice-wave {
+  height: 18px;
+  gap: 2.5px;
+}
+
+.voice-wave-bar {
+  width: 3px;
+  height: 100%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 68%, var(--ink2));
+  transform: scaleY(0.16);
+  transform-origin: center;
+  will-change: transform;
+  transition: transform 65ms linear; /* design-lint: allow (follows the audio level, frame by frame) */
+}
+html[data-platform="mac"] .voice-wave-bar {
+  width: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-slot,
+  .voice-wave,
+  .voice-wave-bar {
+    transition: none;
+    animation: none;
+  }
+}
 
 /* ---- Popover Menus (+ / Model / Folder) ---- */
 
@@ -1948,8 +2250,8 @@ html[data-platform="ios"]:not(.pointer-mouse) .complete-item { min-height: 44px;
 .drop-ring {
   position: fixed;
   top: calc(var(--inset-top) + var(--safe-top) + 8px);
-  right: 8px;
-  bottom: calc(var(--inset-bottom) + var(--safe-bottom) + 8px);
+  width: calc(var(--vp-w, 100vw) - 16px);
+  height: calc(var(--vp-h, 100dvh) - var(--inset-top) - var(--safe-top) - var(--inset-bottom) - var(--safe-bottom) - 16px);
   left: 8px;
   border-radius: var(--r-card);
   border: 2px solid var(--accent);
@@ -2269,8 +2571,8 @@ html[data-mode="artifact"] #root.artifact-kind-html {
 .artifact-html-wrap {
   position: fixed;
   top: calc(var(--inset-top) + var(--safe-top));
-  right: 0;
-  bottom: calc(var(--inset-bottom) + var(--safe-bottom));
+  width: var(--vp-w, 100vw);
+  height: calc(var(--vp-h, 100dvh) - var(--inset-top) - var(--safe-top) - var(--inset-bottom) - var(--safe-bottom));
   left: 0;
   overflow: hidden;
   background: var(--paper);
@@ -2286,7 +2588,7 @@ html[data-mode="artifact"] #root.artifact-kind-html {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: calc(100dvh - var(--inset-top) - var(--safe-top) - var(--inset-bottom) - var(--safe-bottom) - 56px);
+  min-height: calc(var(--vp-h, 100dvh) - var(--inset-top) - var(--safe-top) - var(--inset-bottom) - var(--safe-bottom) - 56px);
 }
 .artifact-image {
   max-width: 100%;
@@ -2317,6 +2619,20 @@ html[data-mode="artifact"] #root.artifact-kind-html {
   }
   .pending-retry:hover {
     filter: brightness(0.95);
+  }
+  .voice-btn:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--ink);
+  }
+  .voice-cancel:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 14%, transparent);
+    color: var(--danger);
+  }
+  .voice-stop:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--ink) 14%, transparent);
+  }
+  .voice-send:hover:not(:disabled) {
+    filter: brightness(0.94);
   }
   .md a:hover { text-decoration: underline; }
 }
@@ -2364,6 +2680,7 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
 }
 .live-row.leaving { position: absolute; left: 0; right: 0; }
 .live-icon { width: 16px; height: 16px; flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--ink2); }
+.plugin-icon { width: 16px; height: 16px; border-radius: var(--r-mark); display: block; }
 .live-act { color: var(--ink); font-weight: 500; flex: none; }
 .live-detail { color: var(--ink2); overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
 .live-detail.mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: calc(var(--live-font) - 1.5px); }
@@ -2459,9 +2776,21 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
   .live-area.paned:hover { background: none; }
   .live-area.paned:hover::before { background: var(--pane-hover); }
 }
+/* The agent's own progress in the live area: a step per row, its agents and its figure on the same
+   line, a thin bar under a step that counts. */
+.progress-title { color: var(--ink); min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.progress-row.working .progress-title { font-weight: 500; }
+.progress-out { position: relative; flex: none; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--accent); }
+.progress-out img { position: absolute; inset: 0; width: 16px; height: 16px; border-radius: 3px; background: var(--bg, #fff); }
+.progress-row.completed .progress-title, .progress-row.pending .progress-title { color: var(--ink2); }
+.progress-row.cancelled .progress-title { color: var(--ink3); text-decoration: line-through; }
+.progress-marks { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.progress-marks .member-ref-icon { display: inline-flex; }
 /* The state mark of a step: one 14px circle whatever the state. */
 .glyph { display: block; flex: none; }
 .glyph .line { stroke: var(--ink3); }
+.glyph .track { stroke: var(--accent-soft); }
+.glyph .arc { stroke: var(--accent); }
 .glyph.completed .fill { fill: var(--green, #34c759); }
 .glyph.failed .fill { fill: var(--danger); }
 .glyph .mark { stroke: #fff; }
@@ -2496,43 +2825,31 @@ html[data-view="map"] #root { padding: 0; max-width: none; height: 100%; }
   user-select: none; -webkit-user-select: none;
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
-  --track: light-dark(#c7c7cc, #48484a);
+  --track: light-dark(#c7c7cc, #56565a);
 }
 .bg-edges { position: absolute; inset: 0; overflow: visible; }
-.bg-edge { fill: none; stroke: var(--track); stroke-linecap: round; transition: opacity var(--t-standard), stroke var(--t-standard); }
-.bg-blob { fill: var(--track); transition: opacity var(--t-standard), fill var(--t-standard); }
-.bg-edge.on { stroke: var(--ink3); }
-.bg-blob.on { fill: var(--ink3); }
-/* A pair still talking: its bridge stays lit in the sender's color, breathing softly. */
-.bg-flow {
-  pointer-events: none;
-  filter: drop-shadow(0 0 2px currentColor); animation: bg-glow 2.4s ease-in-out infinite;
-}
+.bg-edge, .bg-flow { fill: none; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; transition: opacity var(--t-standard); }
+.bg-edge { stroke: var(--track); stroke-width: 1.5px; }
+/* A pair still talking: its line stays lit in the two members' colors, breathing softly. */
+.bg-flow { stroke-width: 2px; animation: bg-glow 2.4s ease-in-out infinite; }
 @keyframes bg-glow { 50% { opacity: .72; } }
 .bg-nodes { position: absolute; inset: 0; pointer-events: none; }
 .bg-node {
-  position: absolute; transform: translate(-50%, -17px);
-  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  position: absolute; transform: translate(-50%, -50%);
+  width: 44px; height: 44px; display: flex; align-items: center; justify-content: center;
   cursor: pointer; pointer-events: auto; transition: opacity var(--t-standard);
 }
-.bg.compact .bg-node { transform: translate(-50%, -13px); gap: 3px; }
-.bg.compact .bg-icon { width: 26px; height: 26px; }
-.bg.compact .bg-label { font-size: 10px; line-height: 11px; }
-.bg-icon {
-  position: relative;
-  width: 34px; height: 34px;
-  display: inline-flex; align-items: center; justify-content: center;
+/* The working spinner sits on the card. */
+.bg .bloub-spin { background: var(--card); }
+/* A subagent on its parent's corner: hollow over the card, ringed in the card's color so it reads apart from the mark under it. */
+.bg { --bloub-under: var(--card); }
+.bg-clone {
+  position: absolute; display: flex; pointer-events: none;
+  filter: drop-shadow(1.2px 0 0 var(--card)) drop-shadow(-1.2px 0 0 var(--card)) drop-shadow(0 1.2px 0 var(--card)) drop-shadow(0 -1.2px 0 var(--card));
 }
 @media (prefers-reduced-motion: reduce) { .bg-flow { animation: none; } }
-.bg-label {
-  display: flex; flex-direction: column; align-items: center;
-  font-size: 11px; line-height: 13px; font-weight: 500; color: var(--ink2); white-space: nowrap;
-  text-shadow: 0 0 3px var(--card), 0 0 3px var(--card), 0 0 3px var(--card);
-}
-.bg-label > span { display: inline-flex; align-items: center; gap: 3px; }
-.bg.focus .bg-edge:not(.on), .bg.focus .bg-blob:not(.on), .bg.focus .bg-node:not(.on) { opacity: .18; }
+.bg.focus .bg-edge:not(.on), .bg.focus .bg-node:not(.on) { opacity: .22; }
 .bg.focus .bg-flow:not(.on) { opacity: .15; }
-.bg-node.on .bg-label { color: var(--ink); }
   position: absolute; z-index: 4; width: min(300px, calc(100% - 20px)); max-height: calc(100% - 16px); overflow: hidden;
   background: var(--card); border: var(--hairline) solid var(--line); border-radius: var(--r-menu);
   box-shadow: 0 8px 30px light-dark(#0000001f, #00000080);
@@ -2590,7 +2907,7 @@ html[data-view="map"] #root { padding: 0; max-width: none; height: 100%; }
 
 :root { --press-fill: rgba(120, 120, 128, .2); }
 html[data-theme="dark"] { --press-fill: rgba(120, 120, 128, .32); }
-.plus-btn, .tool-chip, .send-btn, .embed-expand-btn, .selection-reply { touch-action: none; }
+.plus-btn, .tool-chip, .send-btn, .voice-btn, .voice-slot, .embed-expand-btn, .selection-reply { touch-action: none; }
 .press-glow {
   position: absolute;
   inset: 0;
@@ -2607,8 +2924,8 @@ html[data-theme="dark"] .press-glow {
 [data-pressing="dim"] { opacity: .3 !important; transition: none !important; }
 [data-press-fade] { transition: background-color var(--t-slow) ease-out, opacity var(--t-slow) ease-out !important; }
 
-/* ---- Composer panel (after the Shortcuts editor's bottom panel) ----
-   One glass panel: the text field, then a toolbar (+, model, location, send), the same with
+/* ---- Composer panel (2026-11-30, after the Shortcuts editor's bottom panel) ----
+   One glass panel: the text field, then a toolbar (+, model, location, voice, send), the same with
    or without the keyboard. Model and location open the system's menu. The buttons and the input
    are grid items of the box (the bar is display: contents). */
 :root {
@@ -2620,6 +2937,7 @@ html[data-theme="dark"] .press-glow {
   --sf-mask-sparkle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2c.6 5.2 3.6 8.4 9 10-5.4 1.6-8.4 4.8-9 10-.6-5.2-3.6-8.4-9-10 5.4-1.6 8.4-4.8 9-10z'/%3E%3C/svg%3E");
   --sf-mask-asterisk: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E");
   --sf-mask-laptopcomputer: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='4.5' y='5' width='15' height='10.5' rx='1.6' fill='none' stroke='%23000' stroke-width='1.8'/%3E%3Cpath d='M2 18.5h20' stroke='%23000' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E");
+  --sf-mask-cloud: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M7 18.5h10.5a4 4 0 0 0 .6-8 6 6 0 0 0-11.5-1.3A4.7 4.7 0 0 0 7 18.5z' fill='none' stroke='%23000' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E");
   --sf-mask-folder: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M3 7.5A2.5 2.5 0 0 1 5.5 5h3.6l2 2.2h7.4A2.5 2.5 0 0 1 21 9.7v7.8A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5z' fill='none' stroke='%23000' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E");
   --sf-mask-house: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 10.5 12 4l8 6.5V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z' fill='none' stroke='%23000' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E");
   --field-bg: color-mix(in srgb, var(--ink) 6%, transparent);
@@ -2627,13 +2945,15 @@ html[data-theme="dark"] .press-glow {
 }
 .composer-box {
   display: grid;
-  /* + and the chips on the left, send on the right. A chip gives way before anything
+  /* + and the chips on the left, voice and send on the right. A chip gives way before anything
      else: its track shrinks below its text, the others keep their size. */
   grid-template-columns: auto minmax(0, max-content) minmax(0, max-content) 1fr auto;
   grid-template-areas:
     "att att att att att"
+    "prev prev prev prev prev"
     "input input input input input"
-    "plus model loc . send";
+    "plus model loc voice send"
+    "vbar vbar vbar vbar vbar";
   align-items: center;
   gap: 0 2px;
   /* The capsule field sits --pad from the sides and top, and the panel's radius is the field's plus
@@ -2693,6 +3013,7 @@ html[data-platform="mac"] .picker-pop .picker-seg button { height: 26px; }
 html[data-phone="1"] .composer-box { --pad: 12px; --field-r: 29px; }
 .composer-bar { display: contents; }
 .composer-box .att-strip { grid-area: att; margin-bottom: 6px; }
+.composer-box .composer-voice-preview { grid-area: prev; }
 .composer-box .composer-input {
   grid-area: input;
   background-color: var(--field-bg);
@@ -2704,6 +3025,7 @@ html[data-phone="1"] .composer-box { --pad: 12px; --field-r: 29px; }
 }
 .plus-anchor { grid-area: plus; position: relative; }
 .plus-btn,
+.composer-box .voice-btn,
 .composer-box .send-btn {
   width: var(--tool);
   height: var(--tool);
@@ -2714,6 +3036,7 @@ html[data-phone="1"] .composer-box { --pad: 12px; --field-r: 29px; }
   justify-content: center;
   color: var(--ink);
 }
+.composer-box .voice-btn { grid-area: voice; justify-self: end; margin-right: 2px; }
 /* Send is a bare glyph, grey until there is something to send. */
 .composer-box .send-btn { grid-area: send; background: none; color: var(--ink3); }
 .composer-box .send-btn.ready { color: var(--accent); }
@@ -2744,24 +3067,47 @@ html[data-platform="mac"] .tool-chip { height: 28px; padding: 0 8px; border-radi
 .tool-chip[data-picker="location"] { grid-area: loc; }
 .tool-chip.on { background: color-mix(in srgb, var(--ink) 9%, transparent); }
 .tool-chip:disabled { color: var(--ink2); opacity: 1; }
-/* A name ends in an ellipsis when the toolbar is too narrow; the model's effort is dropped first
-   (fitChips). */
+/* A name ends in an ellipsis when the toolbar is too narrow. */
 .tool-chip .sf-icon { flex: none; }
 .chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.chip-sub { flex: none; color: var(--ink2); font-weight: 400; }
-.chip-sub[hidden] { display: none; }
+.composer-box .composer-voice-bar { grid-area: vbar; }
 .composer-row .complete-menu { left: 0; }
 
+/* Recording keeps the panel's size and layout: the field shows the transcript in the input's place,
+   and the voice bar lies over the toolbar's row. The input and toolbar stay in the grid, invisible,
+   so neither the field nor the row changes height. */
+.composer-box.voice-active > .composer-bar > *,
+.composer-box.voice-active > .plus-anchor,
+.composer-box.voice-active > .tool-chip {
+  visibility: hidden;
+  pointer-events: none;
+}
+.composer-box.voice-active .composer-voice-preview {
+  display: block;
+  grid-area: input;
+  align-self: stretch;
+  min-height: 42px;
+  /* The input's own cap, so ending a long recording leaves the field the same height. */
+  max-height: calc(var(--font-body) * var(--line-body) * 8);
+  overflow-y: auto;
+  margin-bottom: 6px;
+  padding: 10px 14px;
+  box-sizing: border-box;
+  background: var(--field-bg);
+  border-radius: var(--field-r);
+}
+/* inline-size containment: the bar spans the row without resizing the toolbar's columns under it. */
+.composer-box.voice-active .composer-voice-bar { grid-row: 4; grid-column: 1 / -1; align-self: stretch; min-width: 0; contain: inline-size; }
 /* iPhone: the same panel with or without the keyboard. At the bottom of the screen it is
    concentric with the screen's corners (Shortcuts' panel: 41 pt corners, inset by the screen's
-   radius less that); above the keyboard it sits 8 pt over it with smaller corners. Only the bottom
-   and the radii differ: the panel keeps its width, so the toolbar never reflows. */
+   radius less that). Above the keyboard it has smaller corners and reaches almost to the screen's
+   edges, 6 pt from them and from the keyboard, so it lines up with the full-width keyboard. */
 html[data-phone="1"] { --rest-inset: max(12px, calc(var(--screen-radius, 55px) - 41px)); }
 html[data-phone="1"] .composer-dock {
   padding: 0 var(--rest-inset) calc(var(--inset-bottom) + var(--rest-inset));
   transition: padding var(--t-slow) var(--ease-out-soft);
 }
-html[data-phone="1"].keyboard-open .composer-dock { padding: 0 var(--rest-inset) calc(var(--kb-offset) + 8px); }
+html[data-phone="1"].keyboard-open .composer-dock { padding: 0 6px calc(var(--kb-offset) + 6px); }
 html[data-phone="1"] .composer-box { transition: border-radius var(--t-slow) var(--ease-out-soft); }
 html[data-phone="1"] .composer-box .composer-input { transition: border-radius var(--t-slow) var(--ease-out-soft); }
 html[data-phone="1"].keyboard-open .composer-box { --field-r: 12px; }
@@ -2856,3 +3202,19 @@ html[data-platform="mac"] .picker-seg button { height: 24px; }
 @media (prefers-color-scheme: dark) {
   .picker-seg button.on { background: rgba(255, 255, 255, .2); }
 }
+
+/* ---- Performance: layout containment & offscreen/hidden animation pause ---- */
+
+.transcript-blocks > div:not([data-block-id="live"]):not(.meta-host):not(.leaving) {
+  contain: layout style;
+}
+.bloub-mark.bloub-offscreen .spinner {
+  animation-play-state: paused;
+}
+html.host-hidden *,
+html.host-hidden *::before,
+html.host-hidden *::after {
+  animation-play-state: paused !important;
+}
+
+body.no-voice .voice-btn { display: none !important; }

@@ -4,11 +4,12 @@ import WebKit
 // Persisted web pages per conversation scope (`Nav.tabs` + `Nav.webTabs`) with an LRU pool
 // (`Nav.livePages`) keeping up to 4 `WebPage` instances alive across Overview <-> Webpage transitions.
 //
-// A localhost address in an answer is a server on the Mac the runner runs on: it opens at the same
-// port on the runner's host (127.0.0.1 on that Mac, its LAN or VPN address from a phone), and `url`
-// keeps showing the localhost address. A `file://` address (an HTML file on that Mac) opens from the
-// runner's `/v1/fs/<path>` with `?token=`, whose cookie lets the page's relative files load too.
-// Such tabs get a cookie store of their own.
+// A localhost address is a server on the work Mac (the machine the runner runs on): it opens through
+// the Hub's ports site, which keeps the machine, port and sign-in in cookies, so such a tab gets
+// a cookie store of its own and `url` keeps showing the localhost address. A `file://` address
+// (an HTML file on the work Mac) opens the same way, from the runner's `/v1/fs/<path>`, so the page's
+// relative files load; inside any such page the Hub turns other localhost addresses into
+// `/__port/<port>/…` on the same site (`apps/host-hub/src/portlinks.ts`).
 
 @Observable @MainActor
 final class WebTab: Identifiable {
@@ -18,8 +19,8 @@ final class WebTab: Identifiable {
     @ObservationIgnored private var made: WebPage?
     /// Bumped when the page is made again in another cookie store.
     private var version = 0
-    /// The host a localhost address was moved to (the runner's), while the page is a local one.
-    @ObservationIgnored private var localHost: String?
+    /// The runner's host while this tab holds a localhost page or file from that Mac.
+    @ObservationIgnored private(set) var localHost: String?
     @ObservationIgnored private var madeLocal = false
 
     /// The page as it last looked on screen, shown over the web view while it comes back (a
@@ -29,10 +30,18 @@ final class WebTab: Identifiable {
     @ObservationIgnored private var shotLoaded = false
     /// Where the page was scrolled when `shot` was taken, restored after a cold load.
     @ObservationIgnored var scrollY: Double = 0
+    @ObservationIgnored private var lastCapturedURL: URL?
+    @ObservationIgnored private var lastCapturedScrollY: Double = -1
     /// When the page last left the screen; a page away longer than `staleAfter` reloads behind
     /// its snapshot when it comes back.
     @ObservationIgnored var hiddenSince: Date?
     static let staleAfter: TimeInterval = 300
+
+    private static let shotCache: NSCache<NSUUID, UIImage> = {
+        let cache = NSCache<NSUUID, UIImage>()
+        cache.countLimit = 24
+        return cache
+    }()
 
     init(id: UUID = UUID(), url: URL?, title: String = "", scrollY: Double = 0) {
         self.id = id
@@ -41,13 +50,29 @@ final class WebTab: Identifiable {
         self.scrollY = scrollY
     }
 
-    /// The snapshot, read from disk the first time it is asked for.
+    /// The decoded snapshot in memory (never performs synchronous disk I/O during SwiftUI body evaluation).
     var snapshot: UIImage? {
-        if !shotLoaded {
-            shotLoaded = true
-            shot = (try? Data(contentsOf: shotFile)).flatMap { UIImage(data: $0) }
+        shot ?? Self.shotCache.object(forKey: id as NSUUID)
+    }
+
+    /// Loads the persisted snapshot from disk off the main thread on first demand.
+    func loadSnapshotIfNeeded() {
+        guard !shotLoaded else { return }
+        shotLoaded = true
+        if let cached = Self.shotCache.object(forKey: id as NSUUID) {
+            if shot == nil { shot = cached }
+            return
         }
-        return shot
+        let file = shotFile
+        let tabID = id
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let data = try? Data(contentsOf: file), let image = UIImage(data: data) else { return }
+            await MainActor.run {
+                Self.shotCache.setObject(image, forKey: tabID as NSUUID)
+                guard let self, self.shot == nil else { return }
+                self.shot = image
+            }
+        }
     }
 
     private static let shotDir: URL = {
@@ -58,9 +83,35 @@ final class WebTab: Identifiable {
     private var shotFile: URL { Self.shotDir.appending(path: "\(id.uuidString).jpg") }
 
     /// Takes the snapshot of the page as it is on screen now. Only call it while the page is in
-    /// the window (a detached web view renders blank).
-    func capture() {
+    /// the window (a detached web view renders blank). When `force` is false, skips if URL and
+    /// scroll position have not changed since the last capture.
+    func capture(force: Bool = true) {
         guard let made, !made.isLoading, let webView = Self.backingWebView(of: made),
+              webView.window != nil, webView.bounds.width > 40, webView.bounds.height > 40 else { return }
+        let currentURL = made.url
+        if !force {
+            Task { [weak self] in
+                let y = (try? await made.callJavaScript("return window.scrollY || 0", contentWorld: .defaultClient) as? Double) ?? self?.scrollY ?? 0
+                guard let self else { return }
+                self.scrollY = y
+                if currentURL == self.lastCapturedURL, abs(y - self.lastCapturedScrollY) < 1, self.shot != nil {
+                    return
+                }
+                self.takeSnapshotNow(made: made, currentURL: currentURL, scrollY: y)
+            }
+            return
+        }
+        takeSnapshotNow(made: made, currentURL: currentURL, scrollY: scrollY)
+        Task { [weak self] in
+            if let y = try? await made.callJavaScript("return window.scrollY || 0", contentWorld: .defaultClient) as? Double {
+                self?.scrollY = y
+                self?.lastCapturedScrollY = y
+            }
+        }
+    }
+
+    private func takeSnapshotNow(made: WebPage, currentURL: URL?, scrollY: Double) {
+        guard !made.isLoading, let webView = Self.backingWebView(of: made),
               webView.window != nil, webView.bounds.width > 40, webView.bounds.height > 40 else { return }
         let config = WKSnapshotConfiguration()
         config.afterScreenUpdates = false
@@ -68,14 +119,12 @@ final class WebTab: Identifiable {
             guard let self, let image else { return }
             self.shot = image
             self.shotLoaded = true
+            self.lastCapturedURL = currentURL
+            self.lastCapturedScrollY = scrollY
+            Self.shotCache.setObject(image, forKey: self.id as NSUUID)
             let file = self.shotFile
             Task.detached(priority: .utility) {
                 if let data = image.jpegData(compressionQuality: 0.75) { try? data.write(to: file, options: .atomic) }
-            }
-        }
-        Task { [weak self] in
-            if let y = try? await made.callJavaScript("return window.scrollY || 0", contentWorld: .defaultClient) as? Double {
-                self?.scrollY = y
             }
         }
     }
@@ -83,6 +132,10 @@ final class WebTab: Identifiable {
     /// Removes the snapshot file when the tab is closed.
     func forgetSnapshot() {
         shot = nil
+        shotLoaded = false
+        lastCapturedURL = nil
+        lastCapturedScrollY = -1
+        Self.shotCache.removeObject(forKey: id as NSUUID)
         try? FileManager.default.removeItem(at: shotFile)
     }
 
@@ -162,7 +215,7 @@ final class WebTab: Identifiable {
     }
 
     /// Enables `-apple-visual-effect: -apple-system-glass-material` on `WebPage`'s underlying
-    /// `WKWebView` for local pages (servers and files on the runner's Mac) only.
+    /// `WKWebView` for trusted local (`ports.example.com`) pages only.
     private static func enableSystemAppearance(on page: WebPage) {
         _ = page.customUserAgent
         guard let webView = backingWebView(of: page) else { return }
@@ -218,7 +271,6 @@ final class WebTab: Identifiable {
         return c?.url
     }
 
-    /// Where the system browser opens this tab: a localhost page on the runner's host.
     var browserURL: URL? { url.map(loadURL) }
 
     /// A server or file on the runner's Mac: a localhost address or a `file://` link.
@@ -395,14 +447,16 @@ extension Nav {
         saveTabs()
     }
 
-    /// Keeps the most recently shown pages loaded and lets the oldest go.
+    /// Keeps the most recently shown pages loaded and lets the oldest off-screen page go.
     func touch(_ id: UUID) {
         livePages.removeAll { $0 == id }
         livePages.append(id)
         while livePages.count > Self.livePages {
-            let old = livePages.removeFirst()
-            // Never a page on screen (pane, agent column or the iPhone drawer's stack).
-            if pane != .web(old), agentPane != .web(old), !phoneStack.contains(.web(old)) { webTabs[old]?.drop() }
+            guard let evictIdx = livePages.firstIndex(where: { old in
+                old != id && pane != .web(old) && agentPane != .web(old) && !phoneStack.contains(.web(old))
+            }) else { break }
+            let old = livePages.remove(at: evictIdx)
+            webTabs[old]?.drop()
         }
     }
 }
@@ -454,15 +508,20 @@ struct PageView: View {
                 if !loading, !covered {
                     Task {
                         try? await Task.sleep(for: .milliseconds(600))
-                        tab.capture()
+                        tab.capture(force: true)
                     }
                 }
             }
+            .onAppear { tab.loadSnapshotIfNeeded() }
             .task(id: tab.id) { await reveal(page) }
-            .onDisappear { tab.hiddenSince = .now }
+            .onDisappear {
+                tab.capture(force: true)
+                tab.hiddenSince = .now
+            }
     }
 
     private func reveal(_ page: WebPage) async {
+        tab.loadSnapshotIfNeeded()
         let cold = page.isLoading
         if !cold, let since = tab.hiddenSince, Date.now.timeIntervalSince(since) > WebTab.staleAfter, tab.url != nil {
             page.reload()
@@ -480,16 +539,16 @@ struct PageView: View {
         }
         await tab.painted()
         guard !Task.isCancelled else { return }
-        withAnimation(Motion.quick) { covered = false }
-        // Keep the snapshot current while the page is on screen.
+        withAnimation(Motion.arrive) { covered = false }
+        // Keep the snapshot current while the page is on screen (skipping unchanged views).
         while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(4))
-            if !Task.isCancelled { tab.capture() }
+            try? await Task.sleep(for: .seconds(20))
+            if !Task.isCancelled { tab.capture(force: false) }
         }
     }
 }
 
-// MARK: - iPhone: the drawer's web page
+// MARK: - iPhone: Desktop Cover Host & the drawer's web page
 
 /// iPhone: a web page in the right drawer, under the single-row Safari glass capsule top bar, with
 /// back, forward, share and new page along the bottom.

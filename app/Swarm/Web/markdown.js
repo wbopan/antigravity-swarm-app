@@ -245,10 +245,42 @@
     }).join("\n");
   }
 
+  const HIGHLIGHT_CACHE_MAX = 256;
+  const HIGHLIGHT_MAX_LEN = 50000;
+  const highlightCache = new Map();
+
+  function lruGet(map, key) {
+    const val = map.get(key);
+    if (val === undefined) return undefined;
+    map.delete(key);
+    map.set(key, val);
+    return val;
+  }
+
+  function lruSet(map, key, val, max) {
+    if (map.size >= max) map.delete(map.keys().next().value);
+    map.set(key, val);
+  }
+
   function highlight(code, lang) {
     const l = String(lang || "").toLowerCase().trim();
-    if (l === "diff" || l === "patch") return highlightDiff(code);
-    if (l === "text" || l === "txt" || l === "plain") return escapeHtml(code);
+    const canCache = code.length <= HIGHLIGHT_MAX_LEN;
+    const cacheKey = canCache ? `${l}\u0000${code}` : "";
+    if (canCache) {
+      const hit = lruGet(highlightCache, cacheKey);
+      if (hit !== undefined) return hit;
+    }
+    let result;
+    if (l === "diff" || l === "patch") {
+      result = highlightDiff(code);
+      if (canCache) lruSet(highlightCache, cacheKey, result, HIGHLIGHT_CACHE_MAX);
+      return result;
+    }
+    if (l === "text" || l === "txt" || l === "plain") {
+      result = escapeHtml(code);
+      if (canCache) lruSet(highlightCache, cacheKey, result, HIGHLIGHT_CACHE_MAX);
+      return result;
+    }
 
     const isShell = l === "sh" || l === "bash" || l === "zsh" || l === "shell";
     const isPy = l === "py" || l === "python";
@@ -364,7 +396,9 @@
       i += 1;
     }
 
-    return out.join("");
+    result = out.join("");
+    if (canCache) lruSet(highlightCache, cacheKey, result, HIGHLIGHT_CACHE_MAX);
+    return result;
   }
 
   // ---- Math -----------------------------------------------------------------
@@ -441,9 +475,11 @@
       return `\u0000T${idx}\u0000`;
     };
 
-    // 1. Protect inline code spans first
+    // 1. Protect inline code spans first. A span that is nothing but an agent's @id shows as that
+    // agent, like a bare @id (agents put mentions in backticks); any other code stays literal.
     let s = String(src ?? "").replace(/(`+)([^`]+?)\1/g, (_, _ticks, inner) => {
-      const special = api.inlineCode && api.inlineCode(inner);
+      const at = api.mention && inner.trim().match(/^@([A-Za-z][\w-]*[A-Za-z0-9])$/);
+      const special = (at && api.mention(at[1])) || (api.inlineCode && api.inlineCode(inner));
       return hold(special || `<code>${escapeHtml(inner)}</code>`);
     });
 
@@ -508,6 +544,14 @@
       const escaped = escapeHtml(safe);
       return pre + hold(`<a href="${escaped}" rel="noopener noreferrer">${escaped}</a>`) + trailing;
     });
+
+    // 5b. @id naming an agent shows as that agent (its mark and name), when the app knows it.
+    if (api.mention) {
+      s = s.replace(/(^|[^\w@./&-])@([A-Za-z][\w-]*[A-Za-z0-9])/g, (m, pre, id) => {
+        const html = api.mention(id);
+        return html ? pre + hold(html) : m;
+      });
+    }
 
     // 6. Bold / Italic / Strikethrough
     // Unlike CommonMark, the punctuation or CJK text around a marker never matters (agents write
@@ -632,6 +676,30 @@
     return lines.map((l) => l.slice(Math.min(cut, l.match(/^\s*/)[0].length))).join("\n");
   }
 
+  const BLOCK_CACHE_MAX = 512;
+  const BLOCK_MAX_LEN = 64000;
+  const blockCache = new Map();
+  let nextFnId = 1;
+  const fnIds = new WeakMap();
+  function fnId(fn) {
+    if (!fn) return 0;
+    let id = fnIds.get(fn);
+    if (!id) { id = nextFnId++; fnIds.set(fn, id); }
+    return id;
+  }
+  function blockCtxKey() {
+    return `${api.sessionId || ""}\u0001${api.allowDemoEmbed ? 1 : 0}\u0001${api.contextKey || ""}\u0001${fnId(api.inlineCode)}:${fnId(api.conversationLink)}:${fnId(api.mention)}`;
+  }
+  function cachedBlock(ctx, kind, raw, compute) {
+    if (raw.length > BLOCK_MAX_LEN) return compute();
+    const key = `${ctx}\u0000${kind}\u0000${raw}`;
+    const hit = lruGet(blockCache, key);
+    if (hit !== undefined) return hit;
+    const html = compute();
+    lruSet(blockCache, key, html, BLOCK_CACHE_MAX);
+    return html;
+  }
+
   function render(markdown) {
     return renderBlocks(markdown).join("");
   }
@@ -641,6 +709,7 @@
     const text = String(markdown ?? "").replace(/\r\n?/g, "\n").trim();
     if (!text) return [];
 
+    const ctx = blockCtxKey();
     const lines = text.split("\n");
     const out = [];
     let i = 0;
@@ -669,11 +738,12 @@
           i += 1;
         }
         const cleanLang = lang.split(/\s+/)[0].toLowerCase();
+        const rawCode = codeLines.join("\n");
         if (cleanLang === "carousel") {
-          const cHtml = renderCarousel(codeLines);
+          const cHtml = cachedBlock(ctx, "C", rawCode, () => renderCarousel(codeLines));
           if (cHtml) out.push(cHtml);
         } else {
-          out.push(renderCodeBlock(codeLines.join("\n"), lang));
+          out.push(cachedBlock("", `F:${lang}`, rawCode, () => renderCodeBlock(rawCode, lang)));
         }
         continue;
       }
@@ -712,7 +782,8 @@
       const heading = trimmed.match(/^(#{1,6})\s+(.+)$/);
       if (heading) {
         const level = heading[1].length;
-        out.push(`<h${level}>${renderInline(heading[2].trim())}</h${level}>`);
+        const hText = heading[2].trim();
+        out.push(cachedBlock(ctx, `H${level}`, hText, () => `<h${level}>${renderInline(hText)}</h${level}>`));
         i += 1;
         continue;
       }
@@ -726,27 +797,32 @@
 
       // GFM Table
       if (trimmed.includes("|") && i + 1 < lines.length && isTableDivider(lines[i + 1])) {
-        const header = parseTableRow(lines[i]);
-        const aligns = parseTableRow(lines[i + 1]).map((c) => {
-          if (c.startsWith(":") && c.endsWith(":")) return "center";
-          if (c.endsWith(":")) return "right";
-          return "left";
-        });
-        const bodyRows = [];
+        const startI = i;
         i += 2;
         while (i < lines.length) {
           const rowLine = lines[i].trim();
           if (!rowLine || !rowLine.includes("|")) break;
-          bodyRows.push(parseTableRow(rowLine));
           i += 1;
         }
-        const heads = header.map((cell) => renderInline(cell));
-        const ths = heads.map((h, idx) => `<th style="text-align:${aligns[idx] || "left"}">${h}</th>`).join("");
-        const trs = bodyRows.map((row) =>
-          `<tr>${header.map((_, idx) => `<td style="text-align:${aligns[idx] || "left"}">${renderInline(row[idx] ?? "")}</td>`).join("")}</tr>`
-        ).join("");
-        const cols = Math.min(Math.max(header.length, 1), 8);
-        out.push(`<div class="md-table-wrap md-cols-${cols}"><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+        const endI = i;
+        const rawTable = lines.slice(startI, endI).join("\n");
+        out.push(cachedBlock(ctx, "T", rawTable, () => {
+          const header = parseTableRow(lines[startI]);
+          const aligns = parseTableRow(lines[startI + 1]).map((c) => {
+            if (c.startsWith(":") && c.endsWith(":")) return "center";
+            if (c.endsWith(":")) return "right";
+            return "left";
+          });
+          const bodyRows = [];
+          for (let r = startI + 2; r < endI; r += 1) bodyRows.push(parseTableRow(lines[r].trim()));
+          const heads = header.map((cell) => renderInline(cell));
+          const ths = heads.map((h, idx) => `<th style="text-align:${aligns[idx] || "left"}">${h}</th>`).join("");
+          const trs = bodyRows.map((row) =>
+            `<tr>${header.map((_, idx) => `<td style="text-align:${aligns[idx] || "left"}">${renderInline(row[idx] ?? "")}</td>`).join("")}</tr>`
+          ).join("");
+          const cols = Math.min(Math.max(header.length, 1), 8);
+          return `<div class="md-table-wrap md-cols-${cols}"><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`;
+        }));
         continue;
       }
 
@@ -757,14 +833,16 @@
           qLines.push(lines[i].trim().replace(/^>\s?/, ""));
           i += 1;
         }
-        const alertMatch = qLines.length && qLines[0].trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/i);
-        if (alertMatch) {
-          const kind = alertMatch[1].toLowerCase();
-          const rest = alertMatch[2] ? [alertMatch[2], ...qLines.slice(1)] : qLines.slice(1);
-          out.push(renderAlert(kind, rest));
-        } else {
-          out.push(`<blockquote>${render(qLines.join("\n"))}</blockquote>`);
-        }
+        const rawQ = qLines.join("\n");
+        out.push(cachedBlock(ctx, "Q", rawQ, () => {
+          const alertMatch = qLines.length && qLines[0].trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/i);
+          if (alertMatch) {
+            const kind = alertMatch[1].toLowerCase();
+            const rest = alertMatch[2] ? [alertMatch[2], ...qLines.slice(1)] : qLines.slice(1);
+            return renderAlert(kind, rest);
+          }
+          return `<blockquote>${render(rawQ)}</blockquote>`;
+        }));
         continue;
       }
 
@@ -773,11 +851,12 @@
       // one list, so numbering runs on across code blocks.
       const listStart = raw.match(LIST_ITEM);
       if (listStart) {
+        const startI = i;
         const indent = listStart[1].length;
         const ordered = /^\d/.test(listStart[2]);
         const tag = ordered ? "ol" : "ul";
         const first = ordered ? parseInt(listStart[2], 10) : 1;
-        const items = [];
+        const specs = [];
         while (i < lines.length) {
           const m = lines[i].match(LIST_ITEM);
           if (!m || m[1].length > indent + 1 || /^\d/.test(m[2]) !== ordered) break;
@@ -795,14 +874,7 @@
           while (body.length && body[0].trim() && !/^(`{3,}|~{3,}|#{1,6}\s|>|\$\$|\\\[)/.test(body[0].trim()) && !LIST_ITEM.test(body[0])) {
             textLines.push(body.shift().trim());
           }
-          const rest = dedent(body);
-          const task = !ordered && m[3].match(/^\[( |x|X)\]\s+(.+)$/);
-          if (task) {
-            const checked = task[1].toLowerCase() === "x";
-            items.push(`<li class="task-item"><span class="task-box${checked ? " checked" : ""}">${checked ? "✓" : ""}</span><span>${renderInline(task[2])}</span></li>`);
-          } else {
-            items.push(`<li>${textLines.map(renderInline).join("<br>")}${rest ? render(rest) : ""}</li>`);
-          }
+          specs.push({ head: m[3], textLines, rest: dedent(body) });
           // A blank line continues the list only when another item of it follows.
           let j = i;
           while (j < lines.length && !lines[j].trim()) j += 1;
@@ -812,29 +884,44 @@
             i = j;
           }
         }
-        out.push(`<${tag}${ordered && first !== 1 ? ` start="${first}"` : ""}>${items.join("")}</${tag}>`);
+        const rawList = lines.slice(startI, i).join("\n");
+        out.push(cachedBlock(ctx, "L", rawList, () => {
+          const items = specs.map(({ head, textLines, rest }) => {
+            const task = !ordered && head.match(/^\[( |x|X)\]\s+(.+)$/);
+            if (task) {
+              const checked = task[1].toLowerCase() === "x";
+              return `<li class="task-item"><span class="task-box${checked ? " checked" : ""}">${checked ? "✓" : ""}</span><span>${renderInline(task[2])}</span></li>`;
+            }
+            return `<li>${textLines.map(renderInline).join("<br>")}${rest ? render(rest) : ""}</li>`;
+          });
+          return `<${tag}${ordered && first !== 1 ? ` start="${first}"` : ""}>${items.join("")}</${tag}>`;
+        }));
         continue;
       }
 
       // Paragraph
-      const para = [];
+      const paraLines = [];
       while (i < lines.length) {
         const cur = lines[i];
         const curT = cur.trim();
         if (!curT) break;
         if (/^(`{3,}|~{3,})/.test(curT)) break;
-        if (para.length && /^<agent-embed\b/i.test(curT)) break;
-        if (para.length && MATH_OPEN.test(curT) && mathBlock(lines, i)) break;
+        if (paraLines.length && /^<agent-embed\b/i.test(curT)) break;
+        if (paraLines.length && MATH_OPEN.test(curT) && mathBlock(lines, i)) break;
         if (/^#{1,6}\s+/.test(curT)) break;
         if (curT.startsWith(">")) break;
         if (/^(\s*)([-*+•]|\d+[.)])\s+/.test(cur)) break;
         if (/^([-*_])\1{2,}$/.test(curT.replace(/\s+/g, ""))) break;
         if (curT.includes("|") && i + 1 < lines.length && isTableDivider(lines[i + 1])) break;
-        para.push(renderInline(curT));
+        paraLines.push(curT);
         i += 1;
       }
-      if (para.length) out.push(`<p>${para.join("<br>")}</p>`);
-      else i += 1;
+      if (paraLines.length) {
+        const rawPara = paraLines.join("\n");
+        out.push(cachedBlock(ctx, "P", rawPara, () => `<p>${paraLines.map(renderInline).join("<br>")}</p>`));
+      } else {
+        i += 1;
+      }
     }
 
     return out;
@@ -1147,7 +1234,7 @@
   }
 
   // inlineCode(text) may return HTML to show instead of a plain code span (the app links member names);
-  // conversationLink(id, labelHtml) the same for a [name](conversation://id) link.
+  // conversationLink(id, labelHtml) the same for a [name](conversation://id) link; mention(id) for @id.
   const api = {
     render,
     renderSource,
@@ -1160,6 +1247,8 @@
     renderMermaid,
     inlineCode: null,
     conversationLink: null,
+    mention: null,
+    contextKey: "",
     sessionId: null,
     allowDemoEmbed: false,
   };

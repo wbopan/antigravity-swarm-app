@@ -105,17 +105,25 @@
     return rawEyes(f, k, yaw, pitch, open).map((e) => [e[0], e[1], e[2], e[3], e[4] + dx, e[5] + dy, e[6], e[7]]);
   }
   /** A gaze the eyes can reach without leaving the face: pulled back toward rest as little as needed. */
+  const SAFE_CACHE_MAX = 256;
   function safeGaze(f, k, yaw, pitch) {
-    const key = `${k}:${yaw.toFixed(2)}:${pitch.toFixed(2)}`;
-    if (f.safe.has(key)) return f.safe.get(key);
+    const qy = Math.round(yaw * 2) / 2, qp = Math.round(pitch * 2) / 2;
+    const key = `${k}:${qy}:${qp}`;
+    const cached = f.safe.get(key);
+    if (cached !== undefined) {
+      f.safe.delete(key);
+      f.safe.set(key, cached);
+      return cached;
+    }
     const s = shiftOf(f, k);
-    const at = (q) => [REST[0] + q * (yaw - REST[0]), REST[1] + q * (pitch - REST[1])];
-    let out = [yaw, pitch];
-    if (!fits(f, rawEyes(f, k, yaw, pitch, 1), s)) {
+    const at = (q) => [REST[0] + q * (qy - REST[0]), REST[1] + q * (qp - REST[1])];
+    let out = [qy, qp];
+    if (!fits(f, rawEyes(f, k, qy, qp, 1), s)) {
       let lo = 0, hi = 1;
       for (let j = 0; j < 10; j++) { const q = (lo + hi) / 2, g = at(q); if (fits(f, rawEyes(f, k, g[0], g[1], 1), s)) lo = q; else hi = q; }
       out = at(lo);
     }
+    if (f.safe.size >= SAFE_CACHE_MAX) f.safe.delete(f.safe.keys().next().value);
     f.safe.set(key, out);
     return out;
   }
@@ -161,7 +169,7 @@
     if (rnd(seed, i, 12) > 0.85) return 1;
     return lid((t - inLane(seed, i * len + 0.2 + rnd(seed, i, 13) * (len - 3.8))) / BLINK);
   }
-  // Eye shapes (plain capsule eyes that keep changing shape, like the lenses
+  // Eye shapes (the user, after Grok Bot: plain capsule eyes that keep changing shape, like the lenses
   // of a Spider-Man or Deadpool mask). Each eye is its capsule with two lids cut into it: `top` and
   // `bot` lower the top lid and raise the bottom one (fractions of its height), `tilt` slants the top
   // lid down toward the nose (focused) or away from it (pleading), `arc` bows the bottom lid up into
@@ -235,12 +243,18 @@
   const hop = (t, i) => { const p = ((((t / 0.9) - i * 0.17) % 1) + 1) % 1; return p < 0.42 ? Math.sin((p / 0.42) * Math.PI) : 0; };
 
   // --- what each agent is doing ----------------------------------------------------------------
-  // Keyed by look (shape/face/color), the same key Swift seeds with: within a swarm no two members
-  // share one, and the same agent has the same one in every place it shows.
+  // Seeded by look (shape/face/color), the same key Swift seeds with, so one agent moves in step
+  // everywhere it shows (and a hollow subagent moves in step with its parent). Motion state keeps
+  // hollow clones under their own `/h` entry so a parent and its subagent never stomp each other.
   const keyOf = (look) => `${look.shape}/${look.face}/${look.color}`;
-  const live = new Map(); // key -> {m: motion, squint, from, at}
+  const liveKeyOf = (key, hollow) => (hollow ? `${key}/h` : key);
+  const EYE_SCALES = [1, 1.2, 1.35];
+  const MOTION_RANK = { stopped: 0, still: 1, watching: 2, asking: 3, working: 4, speaking: 5 };
+  const live = new Map(); // liveKey -> {m: motion, from: {[k]: pose} | null, at, cheer, settled, fixed}
   const now = () => Date.now() / 1000 - 978307200;
   const SETTLE = 0.45;
+  const isActiveMotion = (m) => m === "working" || m === "watching" || m === "speaking";
+  const settleSpan = (entry) => (entry.cheer ? CHEER + 0.4 : SETTLE);
 
   /** speaking, working, watching (a background task, or parked in a wait or an alarm), still or stopped, from a member's state and pose (AgentState). */
   function motionOf(member) {
@@ -252,8 +266,8 @@
     }
   }
 
-  function currentPose(key, entry, f, k, t) {
-    const seed = hash(key);
+  function currentPose(seedKey, entry, f, k, t) {
+    const seed = hash(seedKey);
     let p = pose(entry.m === "speaking" ? "still" : entry.m, seed, t, f, k);
     if (entry.fixed) p.face = FACES[entry.fixed];
     if (entry.cheer) {
@@ -261,17 +275,18 @@
       const c = t - entry.at;
       if (c < CHEER + 0.4) p.face = mixFace(FACES.happy, p.face, Math.max(0, (c - CHEER) / 0.4));
     }
+    const from = entry.from ? (entry.from[k] || entry.from[1]) : null;
     const q = (t - entry.at) / SETTLE;
-    if (entry.from && q < 1) {
+    if (from && q < 1) {
       const e = 1 - Math.pow(1 - Math.max(0, q), 3), mix = (x, y) => x + (y - x) * e;
-      p = { gaze: [mix(entry.from.gaze[0], p.gaze[0]), mix(entry.from.gaze[1], p.gaze[1])], lid: p.lid,
-            lean: [mix(entry.from.lean[0], p.lean[0]), mix(entry.from.lean[1], p.lean[1])], bob: p.bob * e,
-            face: mixFace(entry.from.face, p.face, e) };
+      p = { gaze: [mix(from.gaze[0], p.gaze[0]), mix(from.gaze[1], p.gaze[1])], lid: mix(from.lid, p.lid),
+            lean: [mix(from.lean[0], p.lean[0]), mix(from.lean[1], p.lean[1])], bob: mix(from.bob, p.bob),
+            face: mixFace(from.face, p.face, e) };
     }
     return p;
   }
 
-  // A stopped agent keeps its color and shape, faded 55% toward the system's gray (not plain gray).
+  // A stopped agent keeps its color and shape, faded 55% toward the system's gray (the user: not plain gray).
   const gray = () => (matchMedia("(prefers-color-scheme: dark)").matches ? "#48484a" : "#c7c7cc");
   function faded(color) {
     const hex = (c) => { const m = /^#?([0-9a-f]{6})$/i.exec(c); return m ? [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16)) : null; };
@@ -280,22 +295,68 @@
     return "#" + a.map((v, i) => Math.round(v + (b[i] - v) * 0.55).toString(16).padStart(2, "0")).join("");
   }
 
-  function inner(look, size, t) {
-    const key = keyOf(look), entry = live.get(key) || { m: "still", at: -10 };
+  function computeFrame(look, size, t) {
+    const key = keyOf(look), lk = liveKeyOf(key, look.hollow);
+    const entry = live.get(lk) || { m: "still", at: -10, settled: true };
     if (entry.m === "speaking") {
-      return DOT_X.map((x, i) => {
+      const dots = DOT_X.map((x, i) => {
         const h = hop(t, i);
-        return `<circle cx="${r1(x * ZOOM)}" cy="${r1(10 - 30 * h)}" r="${r1(DOT_R * ZOOM * (1 + 0.08 * h))}" fill="${look.color}"/>`;
-      }).join("");
+        return { cx: r1(x * ZOOM), cy: r1(10 - 30 * h), r: r1(DOT_R * ZOOM * (1 + 0.08 * h)) };
+      });
+      return { mode: "dots", color: look.color, dots };
     }
     const f = frame(look.shape, look.face), k = eyeScale(size);
     const p = currentPose(key, entry, f, k, t);
     let tr = "";
     if (p.lean[0] || p.lean[1]) tr += `translate(${r1(p.lean[0])} ${r1(p.lean[1])})`;
-    if (p.bob) tr += `translate(0 100) scale(${(1 + p.bob * 0.5).toFixed(4)} ${(1 - p.bob).toFixed(4)}) translate(0 -100)`;
+    if (p.bob) tr += `${tr ? " " : ""}translate(0 100) scale(${(1 + p.bob * 0.5).toFixed(4)} ${(1 - p.bob).toFixed(4)}) translate(0 -100)`;
     const placed = placeEyes(f, k, p.gaze[0], p.gaze[1], 0.06 + 0.94 * p.lid);
-    const eyes = placed.map((e, i) => `<path d="${eyePath(e, placed[1 - i] || e, p.face[i] || PLAIN)}" fill="#fff"/>`).join("");
-    return `<g${tr ? ` transform="${tr}"` : ""}><path d="${f.d}" fill="${entry.m === "stopped" ? faded(look.color) : look.color}"/>${eyes}</g>`;
+    const eyeDs = placed.map((e, i) => eyePath(e, placed[1 - i] || e, p.face[i] || PLAIN));
+    const fill = entry.m === "stopped" ? faded(look.color) : look.color;
+    // A subagent is its parent hollowed out: a tint of the color inside, the color as outline and eyes.
+    const stroke = look.hollow ? r1((HALF * 2 * 1.5) / size) : 0;
+    return { mode: "face", d: f.d, fill, tr, eyeDs, stroke };
+  }
+
+  function renderFrameHtml(fr) {
+    if (fr.mode === "dots") {
+      return fr.dots.map((d) => `<circle class="bloub-dot" cx="${d.cx}" cy="${d.cy}" r="${d.r}" fill="${fr.color}"/>`).join("");
+    }
+    const body = fr.stroke
+      ? `fill="${fr.fill}" style="fill:color-mix(in srgb, ${fr.fill} 22%, var(--bloub-under, var(--paper)))" stroke="${fr.fill}" stroke-width="${fr.stroke}"`
+      : `fill="${fr.fill}"`;
+    const eyes = fr.eyeDs.map((d) => `<path class="bloub-eye" d="${d}" fill="${fr.stroke ? fr.fill : "#fff"}"/>`).join("");
+    return `<g class="bloub-body"${fr.tr ? ` transform="${fr.tr}"` : ""}><path class="bloub-bg" d="${fr.d}" ${body}/>${eyes}</g>`;
+  }
+
+  function inner(look, size, t) {
+    return renderFrameHtml(computeFrame(look, size, t));
+  }
+
+  function updateSvg(el, fr) {
+    if (fr.mode === "dots") {
+      const kids = el.children;
+      if (kids.length === fr.dots.length && kids[0] && kids[0].localName === "circle") {
+        for (let i = 0; i < fr.dots.length; i += 1) {
+          const d = fr.dots[i], c = kids[i];
+          c.setAttribute("cy", String(d.cy));
+          c.setAttribute("r", String(d.r));
+        }
+        return;
+      }
+      el.innerHTML = renderFrameHtml(fr);
+      return;
+    }
+    const g = el.firstElementChild;
+    if (g && g.localName === "g" && g.children.length === fr.eyeDs.length + 1 && g.children[0].getAttribute("fill") === fr.fill) {
+      if (fr.tr) g.setAttribute("transform", fr.tr);
+      else if (g.hasAttribute("transform")) g.removeAttribute("transform");
+      for (let i = 0; i < fr.eyeDs.length; i += 1) {
+        g.children[i + 1].setAttribute("d", fr.eyeDs[i]);
+      }
+      return;
+    }
+    el.innerHTML = renderFrameHtml(fr);
   }
 
   /** One eye's outline: its capsule, stretched by `x.wx` and `x.hy`, with the lids of `x` cut in (eye-local y runs
@@ -322,14 +383,22 @@
   }
 
   /** `look`: {shape, face, color}. Without a shape (or the tables), a plain disc in the color. */
-  function svg(look, size) {
+  function svg(look, size, opts) {
     const color = look.color || "#8E8E93";
     const box = `width="${size}" height="${size}" viewBox="${-HALF} ${-HALF} ${HALF * 2} ${HALF * 2}" overflow="visible" aria-hidden="true"`;
-    if (!data || !look.shape) return `<svg class="bloub" ${box}><circle r="100" fill="${color}"/></svg>`;
-    const l = { shape: look.shape, face: look.face, color }, key = keyOf(l);
+    if (!data || !look.shape) {
+      return look.hollow
+        ? `<svg class="bloub" ${box} data-hollow="1"><circle r="100" style="fill:color-mix(in srgb, ${color} 22%, var(--bloub-under, var(--paper)))" stroke="${color}" stroke-width="${r1((HALF * 2 * 1.5) / size)}"/></svg>`
+        : `<svg class="bloub" ${box}><circle r="100" fill="${color}"/></svg>`;
+    }
+    // A hollow mark (a subagent) shares its parent's key, so the two move in step, and carries no badge.
+    const l = { shape: look.shape, face: look.face, color, hollow: !!look.hollow }, key = keyOf(l);
+    const badgeHtml = l.hollow || (opts && opts.badge === false)
+      ? ""
+      : `<span class="bloub-badge" data-bb="${key}" data-size="${size}">${badge(key, size)}</span>`;
     return `<span class="bloub-mark" style="width:${size}px;height:${size}px">` +
-      `<svg class="bloub" ${box} data-bk="${key}" data-size="${size}">${inner(l, size, now())}</svg>` +
-      `<span class="bloub-badge" data-bb="${key}" data-size="${size}">${badge(key, size)}</span></span>`;
+      `<svg class="bloub" ${box} data-bk="${key}" data-size="${size}"${l.hollow ? ' data-hollow="1"' : ""}>${inner(l, size, now())}</svg>` +
+      `${badgeHtml}</span>`;
   }
 
   // The corner badge is part of the mark, as in the native rows: an orange dot while it waits on
@@ -348,49 +417,158 @@
     return "";
   }
 
-  // One loop at 30 fps redraws the marks of agents that move or are settling; still marks are left
-  // alone. It stops when nothing moves.
+  // One loop at 30 fps redraws only onscreen marks of agents that move or are settling; still,
+  // offscreen, and hidden-host marks are left alone. It stops when nothing visible moves.
   let timer = 0;
-  function moving(entry, t) {
-    return entry.m === "working" || entry.m === "watching" || entry.m === "speaking" || t - entry.at < (entry.cheer ? CHEER + 0.4 : SETTLE);
+  let rafId = 0;
+  let paused = false;
+  const visible = new Set();
+  let observed = new WeakSet();
+  const io = typeof IntersectionObserver !== "undefined" ? new IntersectionObserver((entries) => {
+    let becameVisible = false;
+    for (const entry of entries) {
+      const el = entry.target;
+      const mark = el.parentElement;
+      if (entry.isIntersecting) {
+        visible.add(el);
+        if (mark && mark.classList.contains("bloub-offscreen")) mark.classList.remove("bloub-offscreen");
+        becameVisible = true;
+      } else {
+        visible.delete(el);
+        if (mark && mark.classList.contains("bloub-mark")) mark.classList.add("bloub-offscreen");
+      }
+    }
+    if (becameVisible && !paused && !document.hidden) wake();
+  }, { rootMargin: "64px 0px" }) : null;
+
+  function stopLoop() {
+    if (timer) { clearTimeout(timer); timer = 0; }
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
   }
   function tick() {
+    rafId = 0;
     timer = 0;
+    if (paused || document.hidden) return;
     const t = now();
-    const keys = new Set([...live].filter(([, e]) => moving(e, t)).map(([key]) => key));
-    if (!keys.size) return;
-    for (const el of document.querySelectorAll("svg.bloub[data-bk]")) {
-      const key = el.dataset.bk;
-      if (!keys.has(key)) continue;
-      const [shape, face, ...rest] = key.split("/");
-      el.innerHTML = inner({ shape, face, color: rest.join("/") }, +el.dataset.size, t);
+    const keys = new Set();
+    const finalizing = new Set();
+    let keepRunning = false;
+    for (const [lk, e] of live) {
+      if (isActiveMotion(e.m) || t - e.at < settleSpan(e)) {
+        keys.add(lk);
+        keepRunning = true;
+      } else if (!e.settled) {
+        keys.add(lk);
+        finalizing.add(lk);
+      }
     }
-    timer = setTimeout(() => requestAnimationFrame(tick), 1000 / 30 - 4);
+    if (!keys.size) return;
+    if (visible.size) {
+      for (const el of visible) if (!el.isConnected) visible.delete(el);
+    }
+    const all = document.querySelectorAll("svg.bloub[data-bk]");
+    if (!all.length) {
+      for (const lk of finalizing) { const e = live.get(lk); if (e) e.settled = true; }
+      return;
+    }
+    const frameCache = new Map();
+    let updated = 0;
+    for (const el of all) {
+      if (io && !observed.has(el)) {
+        observed.add(el);
+        io.observe(el);
+      }
+      const key = el.dataset.bk, hollow = !!el.dataset.hollow;
+      const lk = liveKeyOf(key, hollow);
+      if (!keys.has(lk)) continue;
+      const isFinal = finalizing.has(lk);
+      if (!isFinal && io && !visible.has(el)) continue;
+      const size = +el.dataset.size;
+      const ck = `${lk}\0${size}`;
+      let fr = frameCache.get(ck);
+      if (!fr) {
+        const [shape, face, ...rest] = key.split("/");
+        fr = computeFrame({ shape, face, color: rest.join("/"), hollow }, size, t);
+        frameCache.set(ck, fr);
+      }
+      updateSvg(el, fr);
+      if (!isFinal) updated += 1;
+    }
+    for (const lk of finalizing) { const e = live.get(lk); if (e) e.settled = true; }
+    if (keepRunning && updated > 0 && !paused && !document.hidden) {
+      timer = setTimeout(() => { timer = 0; rafId = requestAnimationFrame(tick); }, 1000 / 30 - 4);
+    }
   }
-  function wake() { if (!timer) timer = setTimeout(() => requestAnimationFrame(tick), 0); }
+  function wake() {
+    if (paused || document.hidden || timer || rafId || !live.size) return;
+    timer = setTimeout(() => { timer = 0; rafId = requestAnimationFrame(tick); }, 0);
+  }
+  function reset() {
+    live.clear();
+    stopLoop();
+    if (io) io.disconnect();
+    visible.clear();
+    observed = new WeakSet();
+  }
+  function setPaused(p) {
+    const next = Boolean(p);
+    if (paused === next) return;
+    paused = next;
+    if (paused) stopLoop();
+    else wake();
+  }
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) stopLoop();
+      else if (!paused) wake();
+    });
+  }
 
   /** Members as the app sends them ({shape, face, color, state, pose}): what each one's mark shows. */
   function setMembers(members) {
     const t = now();
+    // Collapse duplicates in one pass (archived workers can share a live worker's shape/color)
+    // before mutating `live`, so a batch never thrashes a mark through two states in one call.
+    const batch = new Map();
     for (const m of members || []) {
       if (!m || !m.shape) continue;
       const key = keyOf({ shape: m.shape, face: m.face, color: m.color });
-      const mo = motionOf(m), old = live.get(key);
+      const hollow = !!m.hollow;
+      const lk = liveKeyOf(key, hollow);
+      const mo = motionOf(m);
+      const prev = batch.get(lk);
+      if (prev && (MOTION_RANK[mo] ?? 0) <= (MOTION_RANK[prev.mo] ?? 0)) continue;
+      batch.set(lk, { m, key, hollow, mo });
+    }
+    for (const [lk, { m, key, hollow, mo }] of batch) {
+      const old = live.get(lk);
       if (old && old.m === mo) continue;
       let from = null;
-      if (old && old.m !== "speaking") {
+      if (old) {
         const f = frame(m.shape, m.face);
-        from = currentPose(key, old, f, 1, t);
+        if (old.m === "speaking") {
+          const rest = pose("still", 0, t, f, 1);
+          from = { 1: rest, 1.2: rest, 1.35: rest };
+        } else {
+          // Capture the starting pose at every eye scale: `safeGaze` clamps larger eyes (`k > 1`)
+          // asymmetrically toward top-right, so reusing `k = 1` jumped the eyes down-left on transitions.
+          from = {};
+          for (const k of EYE_SCALES) from[k] = currentPose(key, old, f, k, t);
+        }
       }
       const cheer = !!old && (old.m === "working" || old.m === "speaking") && (mo === "still" || mo === "asking");
-      live.set(key, { m: mo, from, at: old ? t : -10, cheer });
-      for (const el of document.querySelectorAll(".bloub-badge[data-bb]")) {
-        if (el.dataset.bb === key) el.innerHTML = badge(key, +el.dataset.size);
+      live.set(lk, { m: mo, from, at: old ? t : -10, cheer, settled: false });
+      if (!hollow) {
+        for (const el of document.querySelectorAll(".bloub-badge[data-bb]")) {
+          if (el.dataset.bb === key) el.innerHTML = badge(key, +el.dataset.size);
+        }
       }
       if (mo === "stopped" || (old && old.m === "stopped")) {
         // a still mark changes look: redraw it once
         for (const el of document.querySelectorAll("svg.bloub[data-bk]")) {
-          if (el.dataset.bk === key) el.innerHTML = inner({ shape: m.shape, face: m.face, color: m.color }, +el.dataset.size, t);
+          if (el.dataset.bk === key && !!el.dataset.hollow === hollow) {
+            updateSvg(el, computeFrame({ shape: m.shape, face: m.face, color: m.color, hollow }, +el.dataset.size, t));
+          }
         }
       }
     }
@@ -398,6 +576,6 @@
   }
 
   /** For the design page: hold a mark on one eye shape. */
-  function _hold(look, name) { live.set(keyOf(look), { m: "still", at: -10, fixed: name }); }
-  window.Bloub = { svg, setMembers, _hold, _faces: Object.keys(FACES), _placeEyes: placeEyes, _frame: frame, _fits: fits, _shiftOf: shiftOf, _safeGaze: safeGaze, _rawEyes: rawEyes };
+  function _hold(look, name) { live.set(liveKeyOf(keyOf(look), look.hollow), { m: "still", at: -10, settled: true, fixed: name }); }
+  window.Bloub = { svg, setMembers, reset, setPaused, wake, _hold, _faces: Object.keys(FACES), _placeEyes: placeEyes, _frame: frame, _fits: fits, _shiftOf: shiftOf, _safeGaze: safeGaze, _rawEyes: rawEyes };
 })();

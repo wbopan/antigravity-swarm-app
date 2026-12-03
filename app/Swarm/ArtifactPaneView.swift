@@ -19,8 +19,10 @@ struct ArtifactPaneView: View {
     var minTopClearance: CGFloat = 0
     var reloadTrigger: Int = 0
 
-    @State private var host = ArtifactWebHost()
+    @State private var hostOwnerID = UUID()
     @State private var loaded: ArtifactDetailResponse?
+
+    private var host: ArtifactWebHost { nav.artifactHost }
     @State private var isLoading = false
     @State private var loadError: String?
     @State private var comment = ""
@@ -61,7 +63,7 @@ struct ArtifactPaneView: View {
                 .background(Color.paper)
                 .overlay {
                     if isLoading && loaded == nil {
-                        ProgressView()
+                        WaitSpinner()
                     } else if let loadError, loaded == nil {
                         VStack(spacing: 12) {
                             ContentUnavailableView("Couldn't load artifact", systemImage: "doc.text", description: Text(loadError))
@@ -88,9 +90,14 @@ struct ArtifactPaneView: View {
                 .sheetSize()
         }
         .onAppear {
+            host.inner.claimOwner(hostOwnerID)
             bindHost()
             applyHostInsets()
             host.setTheme(themeName)
+            nav.syncPaneHostVisibility()
+        }
+        .onDisappear {
+            nav.loadedArtifactHost?.inner.releaseOwner(hostOwnerID, hide: true)
         }
         .onChange(of: colorScheme) { _, _ in
             host.setTheme(themeName)

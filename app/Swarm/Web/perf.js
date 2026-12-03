@@ -24,6 +24,7 @@
 
   function record(kind, ms, data) {
     const e = Object.assign({ kind, src: "web", t: Date.now() / 1000, ms: Math.round(ms * 10) / 10 }, data || {});
+    if (window.SwarmTrace) window.SwarmTrace.log(kind, Object.assign({ ms: e.ms }, data || {}));
     queue.push(e);
     if (queue.length >= 50) flush();
   }
@@ -126,17 +127,49 @@
   document.addEventListener("keydown", onInputEvent, true);
   document.addEventListener("beforeinput", (e) => { if (e.inputType && e.inputType.startsWith("insertComposition")) onInputEvent(e); }, true);
 
+  // The measuring probe of a Debug build started with `-perf YES` (`Perf.swift`): every message's
+  // synchronous time by type, and every frame, sent to Swift every 5 s.
+  let probe = null;
+  function startProbe() {
+    if (probe) return;
+    probe = {};
+    let last = 0;
+    const frame = (t) => {
+      if (last && !document.hidden) {
+        const gap = t - last;
+        probe.frames = (probe.frames || 0) + 1;
+        if (gap > 34 && gap < 5000) probe.frames_over_34ms = (probe.frames_over_34ms || 0) + 1;
+        if (gap > 100 && gap < 5000) probe.frames_over_100ms = (probe.frames_over_100ms || 0) + 1;
+        if (gap < 5000) probe.frame_max = Math.max(probe.frame_max || 0, gap);
+      }
+      last = document.hidden ? 0 : t;
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+    setInterval(() => {
+      handler.postMessage({ action: "perf", stats: probe });
+      probe = {};
+    }, 5000);
+  }
+
   // Rendering of what Swift sends: the synchronous part, and until the next frame.
   function wrap() {
     const chat = window.SwarmChat;
     if (!chat || chat.__timed) return;
     const receive = chat.receive;
     chat.receive = function (msg) {
+      if (msg && msg.type === "init" && msg.perf) startProbe();
       const start = performance.now();
       const hiddenAtStart = document.hidden;
       const seq = visSeq;
       const result = receive.apply(this, arguments);
       const type = msg && msg.type;
+      if (probe) {
+        const took = performance.now() - start;
+        probe["receive." + type] = (probe["receive." + type] || 0) + 1;
+        probe["receive." + type + "_ms"] = (probe["receive." + type + "_ms"] || 0) + took;
+        probe.receive_max = Math.max(probe.receive_max || 0, took);
+      }
       if (!hiddenAtStart && (type === "setSession" || type === "patch" || type === "setHome")) {
         const sync = performance.now() - start;
         const upserts = (msg.upsert && msg.upsert.length) || (msg.items && msg.items.length) || 0;

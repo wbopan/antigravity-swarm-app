@@ -96,12 +96,7 @@ enum CrashReport {
         let cur = (try? String(contentsOf: trailURL, encoding: .utf8)) ?? ""
         event["trail"] = (old + cur).split(separator: "\n").suffix(100).joined(separator: "\n")
         let build = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
-#if targetEnvironment(macCatalyst)
-        let device = "mac"
-#else
-        let device = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
-#endif
-        let batch: [String: Any] = ["device": device, "build": build, "events": [event]]
+        let batch: [String: Any] = ["device": Telemetry.device, "build": build, "events": [event]]
         guard let data = try? JSONSerialization.data(withJSONObject: batch) else { return }
         try? data.write(to: dir.appendingPathComponent("pending-\(Int(modified.timeIntervalSince1970)).json"))
     }

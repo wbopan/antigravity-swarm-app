@@ -4,15 +4,30 @@ import UIKit
 import WebKit
 
 // Single-row floating Safari-style top bar for the right pane (iPad and Mac), plus shared
-// adaptive capsules reused by iPhone's PhoneWebPage.
+// adaptive capsules reused by iPhone's PhoneWebPage and DesktopCover.
 //
 // Leading `<` (subpages only, symmetric spacer on Overview) -> Center context capsule ->
 // Trailing right-sidebar toggle (pinned at exact coordinates matching SplitDetail's closed toggle).
+
+/// Adaptive variant that inherits colorScheme when `darkSurface == false` (so Light/Dark mode works
+/// normally) and forces `.dark` only over Remote Desktop's pure-black canvas.
+private struct GlassSurfaceModifier: ViewModifier {
+    let darkSurface: Bool
+
+    func body(content: Content) -> some View {
+        if darkSurface {
+            content.environment(\.colorScheme, .dark)
+        } else {
+            content
+        }
+    }
+}
 
 /// Circular glass toggle for showing/hiding the right pane. Mounted in `SplitDetail` when the pane
 /// is closed and in `PaneSafariBar` when open, at identical top/trailing insets so it never jumps.
 struct PaneSidebarToggle: View {
     @Environment(Nav.self) private var nav
+    var darkSurface = false
     var statusColor: Color? = nil
     var titlebarInteractive = true
 
@@ -24,9 +39,9 @@ struct PaneSidebarToggle: View {
         Button { nav.togglePane() } label: {
             Image(systemName: PaneSafariBar.sidebarSymbol)
                 .font(.system(size: PaneSafariBar.iconSize, weight: .medium))
-                .foregroundStyle(Color.primary)
+                .foregroundStyle(darkSurface ? Color.white : Color.primary)
                 .frame(width: PaneSafariBar.circleSize, height: PaneSafariBar.circleSize)
-                .glassControl(.circle)
+                .glassControl(.circle, tint: darkSurface ? Color.darkGlassTint : nil)
                 .overlay(alignment: .topTrailing) {
                     if let statusColor {
                         Circle()
@@ -38,6 +53,7 @@ struct PaneSidebarToggle: View {
                 }
         }
         .buttonStyle(.plain)
+        .modifier(GlassSurfaceModifier(darkSurface: darkSurface))
         .macBarAction(active: titlebarInteractive, help: isOpen ? "Hide Right Pane" : "Show Right Pane") {
             nav.togglePane()
         }
@@ -47,15 +63,19 @@ struct PaneSidebarToggle: View {
     }
 }
 
-/// Quiet circular glass `+` button on Overview that opens a blank web page.
+/// Quiet circular glass `+` menu on Overview for opening a blank webpage or Remote Desktop session on demand.
 struct PaneOverviewAddMenu: View {
     @Environment(Nav.self) private var nav
     let scopeID: String
     var titlebarInteractive = true
 
     var body: some View {
-        Button {
-            nav.openWeb(nil, in: scopeID)
+        Menu {
+            Button {
+                nav.openWeb(nil, in: scopeID)
+            } label: {
+                Label("New Web Page", systemImage: "globe")
+            }
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: PaneSafariBar.iconSize, weight: .medium))
@@ -63,13 +83,10 @@ struct PaneOverviewAddMenu: View {
                 .frame(width: PaneSafariBar.circleSize, height: PaneSafariBar.circleSize)
                 .glassControl(.circle)
         }
-        .buttonStyle(.plain)
-        .macBarAction(active: titlebarInteractive, help: "New Web Page") {
-            nav.openWeb(nil, in: scopeID)
-        }
+        .modifier(QuietMenu())
         .macTitlebarInteractive(active: titlebarInteractive)
-        .help("New Web Page")
-        .accessibilityLabel("New Web Page")
+        .help("Add")
+        .accessibilityLabel("Add")
     }
 }
 
@@ -130,6 +147,7 @@ struct PaneSafariBar: View {
     private var effectiveBarHeight: CGFloat { Self.barHeight(topPad: effectiveTopPad) }
 
     private var isSubpage: Bool { shown != .members }
+    private var isDesktop: Bool { false }
     /// Content stacked over the worker or Board it was opened from (no room for three columns):
     /// the back button returns to that agent and names it.
     private var stackedAgent: Nav.Pane? {
@@ -138,6 +156,7 @@ struct PaneSafariBar: View {
     }
 
     var body: some View {
+        let _ = Perf.count("body.PaneSafariBar")
         HStack(spacing: 8) {
             leadingSlot
             centerSlot
@@ -146,7 +165,7 @@ struct PaneSafariBar: View {
                 PaneOverviewAddMenu(scopeID: scopeID, titlebarInteractive: titlebarInteractive)
             }
             if column != .agent {
-                PaneSidebarToggle(titlebarInteractive: titlebarInteractive)
+                PaneSidebarToggle(darkSurface: isDesktop, titlebarInteractive: titlebarInteractive)
             }
         }
         .padding(.leading, Self.horizontalPad + leadingClearance)
@@ -165,11 +184,12 @@ struct PaneSafariBar: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: Self.iconSize - 1, weight: .semibold))
-                    .foregroundStyle(Color.primary)
+                    .foregroundStyle(isDesktop ? Color.white : Color.primary)
                     .frame(width: Self.circleSize, height: Self.circleSize)
-                    .glassControl(.circle)
+                    .glassControl(.circle, tint: isDesktop ? Color.darkGlassTint : nil)
             }
             .buttonStyle(.plain)
+            .modifier(GlassSurfaceModifier(darkSurface: isDesktop))
             .macBarAction(active: titlebarInteractive, help: "Close") {
                 dismissKeyboard()
                 nav.closeContent()
@@ -189,14 +209,15 @@ struct PaneSafariBar: View {
                         .font(.system(size: Self.labelSize, weight: .semibold))
                         .lineLimit(1)
                 }
-                .foregroundStyle(Color.primary)
+                .foregroundStyle(isDesktop ? Color.white : Color.primary)
                 .padding(.leading, 10)
                 .padding(.trailing, 12)
                 .frame(height: Self.circleSize)
                 .fixedSize()
-                .glassControl(.capsule)
+                .glassControl(.capsule, tint: isDesktop ? Color.darkGlassTint : nil)
             }
             .buttonStyle(.plain)
+            .modifier(GlassSurfaceModifier(darkSurface: isDesktop))
             .macBarAction(active: titlebarInteractive) {
                 dismissKeyboard()
                 nav.pane = agent
@@ -210,11 +231,12 @@ struct PaneSafariBar: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: Self.iconSize, weight: .semibold))
-                    .foregroundStyle(Color.primary)
+                    .foregroundStyle(isDesktop ? Color.white : Color.primary)
                     .frame(width: Self.circleSize, height: Self.circleSize)
-                    .glassControl(.circle)
+                    .glassControl(.circle, tint: isDesktop ? Color.darkGlassTint : nil)
             }
             .buttonStyle(.plain)
+            .modifier(GlassSurfaceModifier(darkSurface: isDesktop))
             .macBarAction(active: titlebarInteractive, help: "Overview") {
                 dismissKeyboard()
                 if column == .agent { nav.agentPane = .members } else { nav.pane = .members }
@@ -560,8 +582,8 @@ extension View {
     }
 
     /// Mounts a native UIKit `UIControl` hit overlay above SwiftUI's `HostingView` on Mac Catalyst
-    /// so every pixel of a top-bar button (over `WKWebView`, `ScrollView` or `WebView`)
-    /// responds on the first click instead of falling through SwiftUI's display-list
+    /// so every pixel of a top-bar button (over `WKWebView`, `ScrollView`, `WebView`, or Remote
+    /// Desktop) responds on the first click instead of falling through SwiftUI's display-list
     /// hit-tester to the content underneath. No-op on iOS and iPadOS.
     @ViewBuilder
     func macBarAction(
