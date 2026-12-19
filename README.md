@@ -1,5 +1,8 @@
 # Agentix
 
+> **Moved & Archived:** Active development of Agentix (core hub, runner, web client, role skills, and native iOS/iPadOS/macOS app) has moved to **[wbopan/agentix](https://github.com/wbopan/agentix)**.
+> This repository is an archived historical snapshot.
+
 A native iPhone, iPad and Mac app plus multi-agent board and runner for your coding agents: [Antigravity CLI](https://antigravity.google) (`agy`), [Claude Code](https://claude.com/claude-code) (`claude`) and [Codex](https://github.com/openai/codex) (`codex`) conversations, plus multi-agent swarms across one or more machines, laid out like a chat app. You get every conversation on your machines, a shared message board and channels graph, a shared Git Wiki memory (`~/personal-wiki`), each agent's own conversation (which you can message directly), native checklists as live progress, a `⌘K` Command Center, cross-agent `@` mentions, artifacts, a Runtime monitor, and the agents' settings, instructions and plugins.
 
 The app was called **Swarm** in the first snapshot of this repository. The Xcode project, target, Swift module and source folders still use that name; the app itself is Agentix.
